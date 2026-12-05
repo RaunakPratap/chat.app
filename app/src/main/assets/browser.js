@@ -490,7 +490,7 @@ async function boot() {
     if (token) {
       const cached = cachedUser();
       if (cached?.id) {
-        me = cached; me.dp = localDp(me.id);
+        me = cached; me.dp = me.dp || localDp(me.id);
         await render();
         setRT(false, '● Offline');
         setTimeout(() => connectWS(true), 1200);
@@ -502,7 +502,7 @@ async function boot() {
 }
 
 async function render() {
-  me.dp = localDp(me.id);
+  me.dp = me.dp || localDp(me.id);
   const av = me.dp ? `<img src="${esc(me.dp)}">` : esc(me.name?.[0]?.toUpperCase() || 'M');
   $('#root').innerHTML = `
   <div class="app">
@@ -880,7 +880,7 @@ function rowTick(m) {
   return '<span class="rowTick">✓</span>';
 }
 function renderChatList(chats) {
-  window.__mychatChats = (Array.isArray(chats) ? chats : []).map(c => ({ ...c, dp: localDp(c.id) || null }));
+  window.__mychatChats = (Array.isArray(chats) ? chats : []).map(c => ({ ...c, dp: c.dp || localDp(c.id) || null }));
   const visible = currentChatFilter === 'unread' ? window.__mychatChats.filter(c => Number(c.unread_count || 0) > 0) : window.__mychatChats;
   const list = $('#list'); if (!list) return;
   list.innerHTML = '';
@@ -922,7 +922,7 @@ function loadOlderHistory() {
 function openChat(u, row = null) {
   switchPrimaryView('chats');
   closeInChatSearch();
-  selected = { ...u, dp: localDp(u.id) || u.dp || null, blocked: !!u.blocked };
+  selected = { ...u, dp: u.dp || localDp(u.id) || null, blocked: !!u.blocked };
   document.querySelectorAll('.row').forEach(x => x.classList.remove('active'));
   row?.classList.add('active');
   $('#title').textContent = u.name;
@@ -1323,7 +1323,16 @@ function handleWS(p) {
     const u = p.user;
     if (u && Number(u.id) !== Number(me?.id)) {
       if (u.dp_forbidden) { setLocalDp(u.id, null); u.dp = null; } else if (u.dp) setLocalDp(u.id, u.dp);
-      if (selected && Number(selected.id) === Number(u.id)) { selected = { ...selected, ...u, dp: localDp(u.id) }; $('#title').textContent = u.name; }
+      if (Array.isArray(window.__mychatChats)) {
+        window.__mychatChats = window.__mychatChats.map(c => Number(c.id) === Number(u.id) ? { ...c, name: u.name || c.name, dp: u.dp_forbidden ? null : (u.dp || localDp(u.id)) } : c);
+        renderChatList(window.__mychatChats);
+      }
+      if (selected && Number(selected.id) === Number(u.id)) {
+        const dpVal = u.dp_forbidden ? null : (u.dp || localDp(u.id));
+        selected = { ...selected, ...u, dp: dpVal };
+        $('#title').textContent = u.name;
+        $('#headAv').innerHTML = dpVal ? `<img src="${esc(dpVal)}">` : esc(u.name?.[0]?.toUpperCase() || '?');
+      }
     }
     return;
   }

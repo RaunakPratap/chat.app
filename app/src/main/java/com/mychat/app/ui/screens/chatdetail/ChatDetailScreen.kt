@@ -3,6 +3,10 @@ package com.mychat.app.ui.screens.chatdetail
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -39,6 +43,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.mychat.app.model.ChatListItem
 import com.mychat.app.model.ChatMessage
 import com.mychat.app.model.User
 import com.mychat.app.ui.components.TickMarks
@@ -63,7 +68,23 @@ fun ChatDetailScreen(
     onBackClick: () -> Unit,
     onEditMessage: (messageId: String, newText: String) -> Unit = { _, _ -> },
     onDeleteMessage: (messageId: String, deleteForAll: Boolean) -> Unit = { _, _ -> },
-    onReactToMessage: (messageId: String, emoji: String) -> Unit = { _, _ -> }
+    onReactToMessage: (messageId: String, emoji: String) -> Unit = { _, _ -> },
+    onAttachMedia: () -> Unit = {},
+    wallpaper: String = "classic",
+    glassUi: Boolean = true,
+    readReceiptsEnabled: Boolean = true,
+    isBlocked: Boolean = false,
+    isMuted: Boolean = false,
+    incognitoKeyboard: Boolean = false,
+    forwardCandidates: List<ChatListItem> = emptyList(),
+    onClearChat: () -> Unit = {},
+    onBlockUser: () -> Unit = {},
+    onUnblockUser: () -> Unit = {},
+    onMuteChat: (durationHours: Int) -> Unit = {},
+    onPinMessage: (messageId: String, pinned: Boolean) -> Unit = { _, _ -> },
+    onForwardMessage: (messageId: String, targetUserIds: List<String>) -> Unit = { _, _ -> },
+    onRetryMessage: (messageId: String) -> Unit = {},
+    onSendMediaFile: (ByteArray, String, String) -> Unit = { _, _, _ -> }
 ) {
     val accent = Color(0xFF0B8C72)
     val accent2 = Color(0xFF14B896)
@@ -74,6 +95,31 @@ fun ChatDetailScreen(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var showClearDialog by remember { mutableStateOf(false) }
+    var showBlockDialog by remember { mutableStateOf(false) }
+
+    val mediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                val cr = context.contentResolver
+                val mime = cr.getType(uri) ?: "image/jpeg"
+                val inputStream = cr.openInputStream(uri)
+                val bytes = inputStream?.readBytes()
+                inputStream?.close()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val ext = if (mime.contains("png")) "png" else if (mime.contains("video")) "mp4" else "jpg"
+                    val fileName = "media_${System.currentTimeMillis()}.$ext"
+                    onSendMediaFile(bytes, fileName, mime)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+    }
 
     // ── In-Chat Search State ──────────────────────────────────────────────────
     var searchMode by remember { mutableStateOf(false) }
@@ -98,6 +144,8 @@ fun ChatDetailScreen(
     var showEmojiPicker by remember { mutableStateOf(false) }
     var showEditDialog by remember { mutableStateOf(false) }
     var editText by remember { mutableStateOf("") }
+    var forwardMessageTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    var selectedForwardIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val bottomSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     // ── Pinned message ────────────────────────────────────────────────────────
@@ -275,19 +323,87 @@ fun ChatDetailScreen(
                         leadingContent = { Text("😊", fontSize = 18.sp) },
                         modifier = Modifier.clickable { showEmojiPicker = true }
                     )
+                    // 📌 Pin / Unpin
+                    if (!msg.id.startsWith("pending_")) {
+                        val isPinned = !msg.pinnedAt.isNullOrBlank()
+                        ListItem(
+                            headlineContent = { Text(if (isPinned) "Unpin Message" else "Pin Message") },
+                            leadingContent = { Text("📌", fontSize = 18.sp) },
+                            modifier = Modifier.clickable {
+                                onPinMessage(msg.id, !isPinned)
+                                showBottomSheet = false
+                                longPressedMessage = null
+                            }
+                        )
+                    }
                     // 📤 Forward
-                    ListItem(
-                        headlineContent = { Text("Forward") },
-                        leadingContent = { Text("📤", fontSize = 18.sp) },
-                        modifier = Modifier.clickable {
-                            showBottomSheet = false
-                            longPressedMessage = null
-                            scope.launch { snackbarHostState.showSnackbar("Forward: Coming soon") }
-                        }
-                    )
+                    if (!msg.id.startsWith("pending_")) {
+                        ListItem(
+                            headlineContent = { Text("Forward") },
+                            leadingContent = { Text("📤", fontSize = 18.sp) },
+                            modifier = Modifier.clickable {
+                                forwardMessageTarget = msg
+                                selectedForwardIds = emptySet()
+                                showBottomSheet = false
+                                longPressedMessage = null
+                            }
+                        )
+                    }
                 }
             }
         }
+    }
+
+    // ── Forward Dialog ────────────────────────────────────────────────────────
+    forwardMessageTarget?.let { fwdMsg ->
+        AlertDialog(
+            onDismissRequest = { forwardMessageTarget = null },
+            title = { Text("Forward Message", fontWeight = FontWeight.Bold) },
+            text = {
+                if (forwardCandidates.isEmpty()) {
+                    Text("No other chats available to forward to.")
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 280.dp)) {
+                        items(forwardCandidates, key = { it.id }) { chat ->
+                            val checked = selectedForwardIds.contains(chat.id)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedForwardIds = if (checked) selectedForwardIds - chat.id else selectedForwardIds + chat.id
+                                    }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = {
+                                        selectedForwardIds = if (checked) selectedForwardIds - chat.id else selectedForwardIds + chat.id
+                                    }
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(chat.displayName, fontSize = 14.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = selectedForwardIds.isNotEmpty(),
+                    onClick = {
+                        val targets = selectedForwardIds.toList()
+                        onForwardMessage(fwdMsg.id, targets)
+                        forwardMessageTarget = null
+                        scope.launch { snackbarHostState.showSnackbar("Forwarded to ${targets.size} chat(s)") }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accent)
+                ) { Text("Forward") }
+            },
+            dismissButton = {
+                TextButton(onClick = { forwardMessageTarget = null }) { Text("Cancel") }
+            }
+        )
     }
 
     // ── Edit Dialog ───────────────────────────────────────────────────────────
@@ -408,10 +524,128 @@ fun ChatDetailScreen(
                         IconButton(onClick = { searchMode = true }) {
                             Icon(Icons.Default.Search, contentDescription = "Search")
                         }
-                        IconButton(onClick = {}) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "More")
+                        Box {
+                            IconButton(onClick = { showMoreMenu = true }) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More")
+                            }
+                            DropdownMenu(
+                                expanded = showMoreMenu,
+                                onDismissRequest = { showMoreMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Search Messages") },
+                                    leadingIcon = { Icon(Icons.Default.Search, null) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        searchMode = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (isMuted) "Unmute Notifications" else "Mute Notifications (8h)") },
+                                    leadingIcon = { Icon(if (isMuted) Icons.Default.Notifications else Icons.Default.NotificationsOff, null) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        val nextHours = if (isMuted) 0 else 8
+                                        onMuteChat(nextHours)
+                                        scope.launch { snackbarHostState.showSnackbar(if (nextHours == 0) "Notifications unmuted" else "Notifications muted for 8h 🔕") }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Export Chat") },
+                                    leadingIcon = { Icon(Icons.Default.Share, null) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        val transcript = messages.joinToString("\n") { m ->
+                                            val sender = if (m.senderId == myId || m.isMine) "You" else targetUser.displayName
+                                            val ts = m.createdAt ?: ""
+                                            val bodyTxt = m.text.ifBlank { "[Media: ${m.media?.originalName ?: "attachment"}]" }
+                                            "[$ts] $sender: $bodyTxt"
+                                        }
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_SUBJECT, "Chat with ${targetUser.displayName}")
+                                            putExtra(Intent.EXTRA_TEXT, transcript.ifBlank { "No messages in this chat." })
+                                        }
+                                        context.startActivity(Intent.createChooser(shareIntent, "Export Chat"))
+                                    }
+                                )
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("Clear Chat", color = MaterialTheme.colorScheme.error) },
+                                    leadingIcon = { Icon(Icons.Default.DeleteSweep, null, tint = MaterialTheme.colorScheme.error) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        showClearDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (isBlocked) "Unblock User" else "Block User", color = MaterialTheme.colorScheme.error) },
+                                    leadingIcon = { Icon(Icons.Default.Block, null, tint = MaterialTheme.colorScheme.error) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        if (isBlocked) {
+                                            onUnblockUser()
+                                            scope.launch { snackbarHostState.showSnackbar("User unblocked") }
+                                        } else {
+                                            showBlockDialog = true
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
+                }
+
+                // Clear Chat Confirmation Dialog
+                if (showClearDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showClearDialog = false },
+                        title = { Text("Clear this chat?", fontWeight = FontWeight.Bold) },
+                        text = { Text("All messages in this conversation will be permanently deleted.") },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    showClearDialog = false
+                                    onClearChat()
+                                    scope.launch { snackbarHostState.showSnackbar("Chat cleared 🗑️") }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("Clear")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showClearDialog = false }) { Text("Cancel") }
+                        },
+                        shape = RoundedCornerShape(20.dp)
+                    )
+                }
+
+                // Block User Confirmation Dialog
+                if (showBlockDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showBlockDialog = false },
+                        title = { Text("Block ${targetUser.displayName}?", fontWeight = FontWeight.Bold) },
+                        text = { Text("Blocked contacts cannot send you messages or view your status.") },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    showBlockDialog = false
+                                    onBlockUser()
+                                    scope.launch { snackbarHostState.showSnackbar("User blocked 🚫") }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("Block")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showBlockDialog = false }) { Text("Cancel") }
+                        },
+                        shape = RoundedCornerShape(20.dp)
+                    )
                 }
 
                 // ── Pinned Message Banner ─────────────────────────────────────
@@ -454,11 +688,17 @@ fun ChatDetailScreen(
             }
         }
     ) { padding ->
+        val wallpaperModifier = when (wallpaper) {
+            "minimal" -> Modifier.background(Color(0xFF1E282D))
+            "dark" -> Modifier.background(Color(0xFF0F171A))
+            "nature" -> Modifier.background(Brush.verticalGradient(listOf(Color(0xFF0F261E), Color(0xFF081510))))
+            else -> Modifier.background(MaterialTheme.colorScheme.background)
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .background(MaterialTheme.colorScheme.background)
+                .then(wallpaperModifier)
                 .imePadding()
         ) {
             // Message list
@@ -490,13 +730,15 @@ fun ChatDetailScreen(
                     MessageBubble(
                         message = msg,
                         myId = myId,
+                        readReceiptsEnabled = readReceiptsEnabled,
                         onLongPress = {
                             longPressedMessage = msg
                             showBottomSheet = true
                             showDeleteSubMenu = false
                             showEmojiPicker = false
                         },
-                        onReply = { replyTarget = it }
+                        onReply = { replyTarget = it },
+                        onRetry = { onRetryMessage(msg.id) }
                     )
                 }
             }
@@ -552,14 +794,32 @@ fun ChatDetailScreen(
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        IconButton(
+                            onClick = { mediaPickerLauncher.launch("*/*") },
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                        ) {
+                            Icon(
+                                Icons.Default.AttachFile,
+                                contentDescription = "Attach media",
+                                tint = accent
+                            )
+                        }
+
                         OutlinedTextField(
                             value = textInput,
                             onValueChange = { textInput = it },
-                            placeholder = { Text("Message…", fontSize = 14.sp) },
+                            enabled = !isBlocked,
+                            placeholder = { Text(if (isBlocked) "User is blocked" else "Message…", fontSize = 14.sp) },
                             modifier = Modifier.weight(1f),
                             maxLines = 5,
                             shape = RoundedCornerShape(22.dp),
-                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.Sentences,
+                                autoCorrectEnabled = !incognitoKeyboard
+                            ),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = accent,
                                 focusedContainerColor = MaterialTheme.colorScheme.surface,
@@ -604,8 +864,10 @@ fun ChatDetailScreen(
 fun MessageBubble(
     message: ChatMessage,
     myId: String,
+    readReceiptsEnabled: Boolean = true,
     onLongPress: () -> Unit = {},
-    onReply: (ChatMessage) -> Unit = {}
+    onReply: (ChatMessage) -> Unit = {},
+    onRetry: () -> Unit = {}
 ) {
     val isMine = message.senderId == myId || message.isMine
     val accent = Color(0xFF0B8C72)
@@ -846,8 +1108,25 @@ fun MessageBubble(
                             color = textColor.copy(alpha = 0.72f)
                         )
                         if (isMine) {
-                            TickMarks(message.deliveredAt, message.readAt)
+                            TickMarks(
+                                deliveredAt = message.deliveredAt,
+                                readAt = message.readAt,
+                                readReceiptsEnabled = readReceiptsEnabled,
+                                sendStatus = message.sendStatus
+                            )
                         }
+                    }
+                    if (isMine && message.sendStatus == "failed") {
+                        Text(
+                            text = message.errorMessage ?: "Failed · Tap to retry",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier
+                                .align(Alignment.End)
+                                .padding(top = 2.dp)
+                                .clickable { onRetry() }
+                        )
                     }
                 }
             }

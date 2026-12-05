@@ -4,8 +4,11 @@ import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.mychat.app.model.ChatListItem
 import com.mychat.app.model.ChatMessage
+import com.mychat.app.model.CommunityItem
 import com.mychat.app.model.MediaAttachment
 import com.mychat.app.model.Reaction
+import com.mychat.app.model.StatusItem
+import com.mychat.app.model.User
 import com.mychat.app.model.UserSettings
 import com.mychat.app.model.WsMessage
 import kotlinx.coroutines.*
@@ -20,6 +23,23 @@ data class ChatListEvent(val chats: List<ChatListItem>)
 data class SettingsEvent(val settings: UserSettings)
 data class EditEvent(val messageId: String, val body: String, val editedAt: String?)
 data class DeleteEvent(val messageId: String)
+data class IncomingMessageEvent(val message: ChatMessage, val requestId: String? = null)
+data class HistoryEvent(
+    val userId: String,
+    val messages: List<ChatMessage>,
+    val hasMore: Boolean,
+    val beforeId: Long?,
+    val afterId: Long?,
+    val requestId: String? = null
+)
+data class ReactionEvent(val messageId: String, val reactions: List<Reaction>)
+data class PinEvent(val messageId: String, val pinnedAt: String?)
+data class ProfileEvent(val user: User, val isSelf: Boolean, val dpForbidden: Boolean = false)
+data class StatusListEvent(val statuses: List<StatusItem>)
+data class ConversationClearedEvent(val userId: String)
+data class BlockEvent(val userId: String, val blocked: Boolean)
+data class WsErrorEvent(val requestId: String?, val error: String)
+data class CommunityListEvent(val communities: List<CommunityItem>, val isDiscover: Boolean)
 
 class WebSocketManager {
 
@@ -36,12 +56,20 @@ class WebSocketManager {
 
     private var lastUrl: String? = null
     private var lastToken: String? = null
+    @Volatile
+    private var isAppVisible: Boolean = true
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
-    private val _incomingMessages = MutableSharedFlow<ChatMessage>(extraBufferCapacity = 64)
-    val incomingMessages: SharedFlow<ChatMessage> = _incomingMessages.asSharedFlow()
+    private val _syncReadyEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val syncReadyEvents: SharedFlow<String> = _syncReadyEvents.asSharedFlow()
+
+    private val _incomingMessages = MutableSharedFlow<IncomingMessageEvent>(extraBufferCapacity = 64)
+    val incomingMessages: SharedFlow<IncomingMessageEvent> = _incomingMessages.asSharedFlow()
+
+    private val _historyEvents = MutableSharedFlow<HistoryEvent>(extraBufferCapacity = 16)
+    val historyEvents: SharedFlow<HistoryEvent> = _historyEvents.asSharedFlow()
 
     private val _typingEvents = MutableSharedFlow<TypingEvent>(extraBufferCapacity = 32)
     val typingEvents: SharedFlow<TypingEvent> = _typingEvents.asSharedFlow()
@@ -64,6 +92,30 @@ class WebSocketManager {
     private val _deleteEvents = MutableSharedFlow<DeleteEvent>(extraBufferCapacity = 32)
     val deleteEvents: SharedFlow<DeleteEvent> = _deleteEvents.asSharedFlow()
 
+    private val _reactionEvents = MutableSharedFlow<ReactionEvent>(extraBufferCapacity = 32)
+    val reactionEvents: SharedFlow<ReactionEvent> = _reactionEvents.asSharedFlow()
+
+    private val _pinEvents = MutableSharedFlow<PinEvent>(extraBufferCapacity = 16)
+    val pinEvents: SharedFlow<PinEvent> = _pinEvents.asSharedFlow()
+
+    private val _profileEvents = MutableSharedFlow<ProfileEvent>(extraBufferCapacity = 16)
+    val profileEvents: SharedFlow<ProfileEvent> = _profileEvents.asSharedFlow()
+
+    private val _statusEvents = MutableSharedFlow<StatusListEvent>(extraBufferCapacity = 8)
+    val statusEvents: SharedFlow<StatusListEvent> = _statusEvents.asSharedFlow()
+
+    private val _clearedEvents = MutableSharedFlow<ConversationClearedEvent>(extraBufferCapacity = 8)
+    val clearedEvents: SharedFlow<ConversationClearedEvent> = _clearedEvents.asSharedFlow()
+
+    private val _blockEvents = MutableSharedFlow<BlockEvent>(extraBufferCapacity = 8)
+    val blockEvents: SharedFlow<BlockEvent> = _blockEvents.asSharedFlow()
+
+    private val _errorEvents = MutableSharedFlow<WsErrorEvent>(extraBufferCapacity = 16)
+    val errorEvents: SharedFlow<WsErrorEvent> = _errorEvents.asSharedFlow()
+
+    private val _communityEvents = MutableSharedFlow<CommunityListEvent>(extraBufferCapacity = 8)
+    val communityEvents: SharedFlow<CommunityListEvent> = _communityEvents.asSharedFlow()
+
     var onUrlRefreshNeeded: (suspend () -> String?)? = null
 
     fun connect(baseUrl: String, token: String) {
@@ -76,15 +128,19 @@ class WebSocketManager {
             cleanBase.replace("https://", "wss://")
         } else {
             cleanBase.replace("http://", "ws://")
-        } + "/ws?access_token=$token&token=$token"
+        } + "/ws"
 
-        val request = Request.Builder().url(wsUrl).build()
+        val request = Request.Builder()
+            .url(wsUrl)
+            .header("Authorization", "Bearer $token")
+            .header("X-Access-Token", token)
+            .build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 _isConnected.value = true
                 startHeartbeat()
-                // Request sync after connect
+                webSocket.send(gson.toJson(mapOf("type" to "app:visibility", "visible" to isAppVisible)))
                 webSocket.send(gson.toJson(mapOf("type" to "sync")))
             }
 
@@ -94,12 +150,17 @@ class WebSocketManager {
                     val type = jsonObj.get("type")?.asString ?: ""
 
                     when (type) {
-                        "ready", "pong" -> {
+                        "ready" -> {
+                            _isConnected.value = true
+                            scope.launch { _syncReadyEvents.emit("ready") }
+                        }
+                        "pong" -> {
                             _isConnected.value = true
                         }
                         "sync:required" -> {
                             _isConnected.value = true
                             webSocket.send(gson.toJson(mapOf("type" to "sync")))
+                            scope.launch { _syncReadyEvents.emit("sync:required") }
                         }
                         "chat:list" -> {
                             val wsMsg = gson.fromJson(text, WsMessage::class.java)
@@ -112,13 +173,37 @@ class WebSocketManager {
                                 scope.launch { _settingsEvents.emit(SettingsEvent(s)) }
                             }
                         }
+                        "history" -> {
+                            val uid = jsonObj.get("user_id")?.let { if (!it.isJsonNull) it.asString else "" } ?: ""
+                            val hasMore = jsonObj.get("has_more")?.asBoolean ?: false
+                            val beforeId = jsonObj.get("before_id")?.let { if (!it.isJsonNull) it.asLong else null }
+                            val afterId = jsonObj.get("after_id")?.let { if (!it.isJsonNull) it.asLong else null }
+                            val reqId = jsonObj.get("request_id")?.let { if (!it.isJsonNull) it.asString else null }
+                            val arr = jsonObj.getAsJsonArray("messages")
+                            val msgs = if (arr != null) {
+                                arr.mapNotNull { el ->
+                                    if (el.isJsonObject) parseMessageObject(el.asJsonObject) else null
+                                }
+                            } else emptyList()
+                            if (uid.isNotBlank()) {
+                                scope.launch {
+                                    _historyEvents.emit(HistoryEvent(uid, msgs, hasMore, beforeId, afterId, reqId))
+                                }
+                            }
+                        }
                         "chat_message", "message" -> {
-                            parseAndEmitMessage(jsonObj)
+                            val msgObj = if (jsonObj.has("message") && jsonObj.get("message").isJsonObject) {
+                                jsonObj.getAsJsonObject("message")
+                            } else jsonObj
+                            val reqId = jsonObj.get("request_id")?.let { if (!it.isJsonNull) it.asString else null }
+                            parseMessageObject(msgObj)?.let { msg ->
+                                scope.launch { _incomingMessages.emit(IncomingMessageEvent(msg, reqId)) }
+                            }
                         }
                         "delivered", "read" -> {
-                            val msgId = jsonObj.get("message_id")?.asString ?: ""
-                            val delAt = jsonObj.get("delivered_at")?.asString
-                            val readAt = jsonObj.get("read_at")?.asString
+                            val msgId = jsonObj.get("message_id")?.let { if (!it.isJsonNull) it.asString else "" } ?: ""
+                            val delAt = jsonObj.get("delivered_at")?.let { if (!it.isJsonNull) it.asString else null }
+                            val readAt = jsonObj.get("read_at")?.let { if (!it.isJsonNull) it.asString else null }
                             if (msgId.isNotBlank()) {
                                 scope.launch { _receiptEvents.emit(ReceiptEvent(msgId, delAt, readAt)) }
                             }
@@ -126,7 +211,7 @@ class WebSocketManager {
                         "message:edited" -> {
                             val msgId = jsonObj.get("message_id")?.asString ?: ""
                             val body = jsonObj.get("body")?.asString ?: ""
-                            val editedAt = jsonObj.get("edited_at")?.asString
+                            val editedAt = jsonObj.get("edited_at")?.let { if (!it.isJsonNull) it.asString else null }
                             if (msgId.isNotBlank()) {
                                 scope.launch { _editEvents.emit(EditEvent(msgId, body, editedAt)) }
                             }
@@ -135,6 +220,23 @@ class WebSocketManager {
                             val msgId = jsonObj.get("message_id")?.asString ?: ""
                             if (msgId.isNotBlank()) {
                                 scope.launch { _deleteEvents.emit(DeleteEvent(msgId)) }
+                            }
+                        }
+                        "message:pinned", "message:pin:done" -> {
+                            val msgId = jsonObj.get("message_id")?.asString ?: ""
+                            val pinnedAt = jsonObj.get("pinned_at")?.let { if (!it.isJsonNull) it.asString else null }
+                            if (msgId.isNotBlank()) {
+                                scope.launch { _pinEvents.emit(PinEvent(msgId, pinnedAt)) }
+                            }
+                        }
+                        "reaction:update", "reaction:done" -> {
+                            val msgId = jsonObj.get("message_id")?.asString ?: ""
+                            val arr = jsonObj.getAsJsonArray("reactions")
+                            val list = if (arr != null) {
+                                arr.mapNotNull { runCatching { gson.fromJson(it, Reaction::class.java) }.getOrNull() }
+                            } else emptyList()
+                            if (msgId.isNotBlank()) {
+                                scope.launch { _reactionEvents.emit(ReactionEvent(msgId, list)) }
                             }
                         }
                         "typing" -> {
@@ -147,10 +249,53 @@ class WebSocketManager {
                         "presence" -> {
                             val uid = jsonObj.get("user_id")?.asString ?: ""
                             val online = jsonObj.get("online")?.asBoolean ?: false
-                            val lastSeen = jsonObj.get("last_seen")?.asString
+                            val lastSeen = jsonObj.get("last_seen")?.let { if (!it.isJsonNull) it.asString else null }
                             if (uid.isNotBlank()) {
                                 scope.launch { _presenceEvents.emit(PresenceEvent(uid, online, lastSeen)) }
                             }
+                        }
+                        "profile", "profile:update" -> {
+                            val uObj = jsonObj.get("user")
+                            if (uObj != null && uObj.isJsonObject) {
+                                val user = gson.fromJson(uObj, User::class.java)
+                                val dpForbidden = uObj.asJsonObject.get("dp_forbidden")?.asBoolean ?: false
+                                scope.launch { _profileEvents.emit(ProfileEvent(user, type == "profile", dpForbidden)) }
+                            }
+                        }
+                        "status:list", "status:update", "status:done" -> {
+                            val arr = jsonObj.getAsJsonArray("statuses")
+                            val list = if (arr != null) {
+                                arr.mapNotNull { runCatching { gson.fromJson(it, StatusItem::class.java) }.getOrNull() }
+                            } else emptyList()
+                            scope.launch { _statusEvents.emit(StatusListEvent(list)) }
+                        }
+                        "conversation:cleared" -> {
+                            val uid = jsonObj.get("user_id")?.asString ?: ""
+                            if (uid.isNotBlank()) {
+                                scope.launch { _clearedEvents.emit(ConversationClearedEvent(uid)) }
+                            }
+                        }
+                        "block" -> {
+                            val uid = jsonObj.get("user_id")?.asString ?: ""
+                            val blocked = jsonObj.get("blocked")?.asBoolean ?: false
+                            if (uid.isNotBlank()) {
+                                scope.launch { _blockEvents.emit(BlockEvent(uid, blocked)) }
+                            }
+                        }
+                        "community:discover", "community:list" -> {
+                            val arr = jsonObj.getAsJsonArray("communities")
+                            val list = if (arr != null) {
+                                arr.mapNotNull { runCatching { gson.fromJson(it, CommunityItem::class.java) }.getOrNull() }
+                            } else emptyList()
+                            scope.launch { _communityEvents.emit(CommunityListEvent(list, type == "community:discover")) }
+                        }
+                        "community:done" -> {
+                            requestCommunities()
+                        }
+                        "error" -> {
+                            val reqId = jsonObj.get("request_id")?.let { if (!it.isJsonNull) it.asString else null }
+                            val err = jsonObj.get("error")?.let { if (!it.isJsonNull) it.asString else "Realtime error" } ?: "Realtime error"
+                            scope.launch { _errorEvents.emit(WsErrorEvent(reqId, err)) }
                         }
                     }
                 } catch (e: Exception) {
@@ -178,28 +323,25 @@ class WebSocketManager {
         })
     }
 
-    private fun parseAndEmitMessage(jsonObj: JsonObject) {
-        val msgObj = if (jsonObj.has("message") && jsonObj.get("message").isJsonObject) {
-            jsonObj.getAsJsonObject("message")
-        } else jsonObj
-
-        val sender = msgObj.get("sender_id")?.asString
-            ?: msgObj.get("senderId")?.asString ?: ""
-        val receiver = msgObj.get("receiver_id")?.asString
-            ?: msgObj.get("receiverId")?.asString ?: ""
-        val body = msgObj.get("body")?.asString
-            ?: msgObj.get("text")?.asString
-            ?: msgObj.get("content")?.asString ?: ""
-        val msgId = msgObj.get("id")?.asString ?: System.currentTimeMillis().toString()
-        val deliveredAt = msgObj.get("delivered_at")?.asString
-        val readAt = msgObj.get("read_at")?.asString
-        val createdAt = msgObj.get("created_at")?.asString
-        val senderName = msgObj.get("sender_name")?.asString
-        val replyToId = msgObj.get("reply_to_id")?.asLong
-        val replySenderName = msgObj.get("reply_sender_name")?.asString
-        val replyBody = msgObj.get("reply_body")?.asString
-        val editedAt = msgObj.get("edited_at")?.asString
-        val forwardedFromId = msgObj.get("forwarded_from_id")?.asLong
+    private fun parseMessageObject(msgObj: JsonObject): ChatMessage? {
+        val sender = msgObj.get("sender_id")?.let { if (!it.isJsonNull) it.asString else null }
+            ?: msgObj.get("senderId")?.let { if (!it.isJsonNull) it.asString else null } ?: ""
+        val receiver = msgObj.get("receiver_id")?.let { if (!it.isJsonNull) it.asString else null }
+            ?: msgObj.get("receiverId")?.let { if (!it.isJsonNull) it.asString else null } ?: ""
+        val body = msgObj.get("body")?.let { if (!it.isJsonNull) it.asString else null }
+            ?: msgObj.get("text")?.let { if (!it.isJsonNull) it.asString else null }
+            ?: msgObj.get("content")?.let { if (!it.isJsonNull) it.asString else null } ?: ""
+        val msgId = msgObj.get("id")?.let { if (!it.isJsonNull) it.asString else null } ?: System.currentTimeMillis().toString()
+        val deliveredAt = msgObj.get("delivered_at")?.let { if (!it.isJsonNull) it.asString else null }
+        val readAt = msgObj.get("read_at")?.let { if (!it.isJsonNull) it.asString else null }
+        val createdAt = msgObj.get("created_at")?.let { if (!it.isJsonNull) it.asString else null }
+        val senderName = msgObj.get("sender_name")?.let { if (!it.isJsonNull) it.asString else null }
+        val replyToId = msgObj.get("reply_to_id")?.let { if (!it.isJsonNull) it.asLong else null }
+        val replySenderName = msgObj.get("reply_sender_name")?.let { if (!it.isJsonNull) it.asString else null }
+        val replyBody = msgObj.get("reply_body")?.let { if (!it.isJsonNull) it.asString else null }
+        val editedAt = msgObj.get("edited_at")?.let { if (!it.isJsonNull) it.asString else null }
+        val forwardedFromId = msgObj.get("forwarded_from_id")?.let { if (!it.isJsonNull) it.asLong else null }
+        val pinnedAt = msgObj.get("pinned_at")?.let { if (!it.isJsonNull) it.asString else null }
 
         // Parse media
         var media: MediaAttachment? = null
@@ -219,7 +361,7 @@ class WebSocketManager {
         }
 
         if (body.isNotBlank() || media != null) {
-            val msg = ChatMessage(
+            return ChatMessage(
                 id = msgId,
                 senderId = sender,
                 receiverId = receiver,
@@ -233,23 +375,50 @@ class WebSocketManager {
                 replySenderName = replySenderName,
                 replyBody = replyBody,
                 forwardedFromId = forwardedFromId,
+                pinnedAt = pinnedAt,
                 media = media,
-                reactions = reactions
+                reactions = reactions,
+                sendStatus = "sent"
             )
-            scope.launch { _incomingMessages.emit(msg) }
         }
+        return null
     }
 
-    fun sendMessage(receiverId: String, text: String, replyToId: Long? = null, mediaId: String? = null): Boolean {
-        val reqId = "msg_${System.currentTimeMillis()}"
+    fun sendMessage(
+        receiverId: String,
+        text: String,
+        replyToId: Long? = null,
+        mediaId: String? = null,
+        requestId: String = "msg_${System.currentTimeMillis()}"
+    ): Boolean {
+        if (!_isConnected.value || webSocket == null) return false
         val payload = mutableMapOf<String, Any>(
             "type" to "message",
             "receiver_id" to (receiverId.toLongOrNull() ?: receiverId),
             "body" to text,
-            "request_id" to reqId
+            "request_id" to requestId
         )
         if (replyToId != null) payload["reply_to_id"] = replyToId
         if (mediaId != null) payload["media_id"] = mediaId
+        return webSocket?.send(gson.toJson(payload)) ?: false
+    }
+
+    fun requestHistory(
+        userId: String,
+        beforeId: Long? = null,
+        afterId: Long? = null,
+        limit: Int = 40,
+        requestId: String = "hist_${System.currentTimeMillis()}"
+    ): Boolean {
+        if (!_isConnected.value || webSocket == null) return false
+        val payload = mutableMapOf<String, Any>(
+            "type" to "history",
+            "user_id" to (userId.toLongOrNull() ?: userId),
+            "limit" to limit,
+            "request_id" to requestId
+        )
+        if (beforeId != null) payload["before_id"] = beforeId
+        if (afterId != null) payload["after_id"] = afterId
         return webSocket?.send(gson.toJson(payload)) ?: false
     }
 
@@ -279,9 +448,12 @@ class WebSocketManager {
     }
 
     fun sendVisibility(visible: Boolean): Boolean {
+        isAppVisible = visible
         val payload = mapOf("type" to "app:visibility", "visible" to visible)
         return webSocket?.send(gson.toJson(payload)) ?: false
     }
+
+    fun isVisible(): Boolean = isAppVisible
 
     fun sendEdit(messageId: String, newText: String): Boolean {
         val payload = mapOf(
@@ -304,7 +476,7 @@ class WebSocketManager {
 
     fun sendDeliveredAck(messageId: String): Boolean {
         val payload = mapOf(
-            "type" to "msg:ack",
+            "type" to "delivered",
             "message_id" to (messageId.toLongOrNull() ?: messageId)
         )
         return webSocket?.send(gson.toJson(payload)) ?: false
@@ -312,10 +484,71 @@ class WebSocketManager {
 
     fun sendClearChat(userId: String): Boolean {
         val payload = mapOf(
-            "type" to "chat:clear",
+            "type" to "clear-chat",
             "user_id" to (userId.toLongOrNull() ?: userId)
         )
         return webSocket?.send(gson.toJson(payload)) ?: false
+    }
+
+    fun sendPin(messageId: String, pinned: Boolean): Boolean {
+        val payload = mapOf(
+            "type" to "message:pin",
+            "message_id" to (messageId.toLongOrNull() ?: messageId),
+            "pinned" to pinned
+        )
+        return webSocket?.send(gson.toJson(payload)) ?: false
+    }
+
+    fun sendMuteChat(userId: String, durationHours: Int): Boolean {
+        val payload = mapOf(
+            "type" to "chat:mute",
+            "user_id" to (userId.toLongOrNull() ?: userId),
+            "duration_hours" to durationHours
+        )
+        return webSocket?.send(gson.toJson(payload)) ?: false
+    }
+
+    fun sendForward(messageId: String, receiverIds: List<String>): Boolean {
+        val ids = receiverIds.mapNotNull { it.toLongOrNull() }
+        if (ids.isEmpty()) return false
+        val payload = mapOf(
+            "type" to "message:forward",
+            "message_id" to (messageId.toLongOrNull() ?: messageId),
+            "receiver_ids" to ids
+        )
+        return webSocket?.send(gson.toJson(payload)) ?: false
+    }
+
+    fun sendReaction(messageId: String, emoji: String): Boolean {
+        val payload = mapOf(
+            "type" to "reaction:set",
+            "message_id" to (messageId.toLongOrNull() ?: messageId),
+            "emoji" to emoji
+        )
+        return webSocket?.send(gson.toJson(payload)) ?: false
+    }
+
+    fun requestCommunities(): Boolean {
+        val ok1 = webSocket?.send(gson.toJson(mapOf("type" to "community:list"))) ?: false
+        val ok2 = webSocket?.send(gson.toJson(mapOf("type" to "community:discover"))) ?: false
+        return ok1 || ok2
+    }
+
+    fun createCommunity(name: String, description: String): Boolean {
+        val payload = mapOf(
+            "type" to "community:create",
+            "name" to name,
+            "description" to description
+        )
+        return webSocket?.send(gson.toJson(payload)) ?: false
+    }
+
+    fun joinCommunity(communityId: Long): Boolean {
+        return webSocket?.send(gson.toJson(mapOf("type" to "community:join", "community_id" to communityId))) ?: false
+    }
+
+    fun leaveCommunity(communityId: Long): Boolean {
+        return webSocket?.send(gson.toJson(mapOf("type" to "community:leave", "community_id" to communityId))) ?: false
     }
 
     private fun startHeartbeat() {
@@ -324,7 +557,15 @@ class WebSocketManager {
             while (isActive) {
                 delay(8000)
                 if (_isConnected.value && webSocket != null) {
-                    webSocket?.send(gson.toJson(mapOf("type" to "app:heartbeat", "ts" to System.currentTimeMillis())))
+                    webSocket?.send(
+                        gson.toJson(
+                            mapOf(
+                                "type" to "app:heartbeat",
+                                "visible" to isAppVisible,
+                                "ts" to System.currentTimeMillis()
+                            )
+                        )
+                    )
                 }
             }
         }

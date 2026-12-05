@@ -5,7 +5,8 @@
   "description": "MyChat Node.js realtime chat with PostgreSQL, WebSocket, FCM and chunked media",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test tests/contract.test.mjs"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",

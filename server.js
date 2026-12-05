@@ -327,6 +327,8 @@ async function schema() {
 
   await q(`
     ALTER TABLE media ALTER COLUMN path DROP NOT NULL;
+    ALTER TABLE message_receipts
+      ADD COLUMN IF NOT EXISTS local_read_at TIMESTAMPTZ;
     ALTER TABLE settings
       ADD COLUMN IF NOT EXISTS glass_ui BOOLEAN NOT NULL DEFAULT true,
       ADD COLUMN IF NOT EXISTS glass_intensity INTEGER NOT NULL DEFAULT 70,
@@ -347,9 +349,17 @@ async function schema() {
   `);
 }
 
+function dpPublicUrl(uid, rawDp) {
+  const v = String(rawDp || '').trim();
+  if (!v) return null;
+  if (/^(https?:|data:)/i.test(v)) return v;
+  if (v.startsWith('/api/dp')) return absoluteUrl(v);
+  return absoluteUrl(`/api/dp?id=${encodeURIComponent(uid)}&v=${encodeURIComponent(v)}`);
+}
+
 async function userById(uid) {
-  const u = await one('SELECT id,phone,name,last_seen,admin_disabled FROM users WHERE id=$1', [uid]);
-  if (u) u.dp = null;
+  const u = await one('SELECT id,phone,name,dp,last_seen,admin_disabled FROM users WHERE id=$1', [uid]);
+  if (u) u.dp = dpPublicUrl(u.id, u.dp);
   return u;
 }
 
@@ -389,12 +399,19 @@ async function profile(uid, viewer) {
   const u = await userById(uid);
   if (!u) return null;
   if (Number(uid) !== Number(viewer) && ((await blocked(uid, viewer)) || (await blocked(viewer, uid)))) {
-    return { ...u, dp: null, last_seen: null, online: false };
+    return { ...u, dp: null, dp_forbidden: true, last_seen: null, online: false };
   }
   const canOnline = await privacy(uid, viewer, 'online');
   const canLast = await privacy(uid, viewer, 'last_seen');
+  const canDp = await privacy(uid, viewer, 'dp');
   const pr = await one('SELECT online FROM presence WHERE user_id=$1', [uid]);
-  return { ...u, dp: null, last_seen: canLast ? u.last_seen : null, online: canOnline && !!pr?.online };
+  return {
+    ...u,
+    dp: canDp ? u.dp : null,
+    dp_forbidden: !canDp,
+    last_seen: canLast ? u.last_seen : null,
+    online: canOnline && !!pr?.online,
+  };
 }
 
 async function sessionUser(req) {
@@ -444,6 +461,7 @@ async function conversation(a, b) {
 }
 
 async function chats(uid) {
+  const mySettings = await settings(uid);
   const rows = await all(
     `SELECT u.id,u.phone,u.name,u.dp,u.last_seen,COALESCE(p.online,false) online,c.id conversation_id,
       me.muted_until,
@@ -452,7 +470,7 @@ async function chats(uid) {
       (SELECT m.sender_id FROM messages m WHERE m.conversation_id=c.id AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user_id=$1) ORDER BY m.id DESC LIMIT 1) last_message_sender_id,
       (SELECT r.delivered_at FROM message_receipts r JOIN messages m ON m.id=r.message_id WHERE m.conversation_id=c.id AND m.sender_id=$1 AND m.receiver_id=u.id ORDER BY m.id DESC LIMIT 1) last_delivered_at,
       (SELECT r.read_at FROM message_receipts r JOIN messages m ON m.id=r.message_id WHERE m.conversation_id=c.id AND m.sender_id=$1 AND m.receiver_id=u.id ORDER BY m.id DESC LIMIT 1) last_read_at,
-      (SELECT count(*) FROM messages m JOIN message_receipts r ON r.message_id=m.id WHERE m.conversation_id=c.id AND m.receiver_id=$1 AND r.read_at IS NULL AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user_id=$1)) unread_count
+      (SELECT count(*) FROM messages m JOIN message_receipts r ON r.message_id=m.id WHERE m.conversation_id=c.id AND m.receiver_id=$1 AND r.read_at IS NULL AND r.local_read_at IS NULL AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user_id=$1)) unread_count
     FROM users u
     JOIN conversation_members cm ON cm.user_id=u.id
     JOIN conversation_members me ON me.conversation_id=cm.conversation_id AND me.user_id=$1
@@ -467,12 +485,14 @@ async function chats(uid) {
     const b = (await blocked(uid, r.id)) || (await blocked(r.id, uid));
     const canLast = !b && (await privacy(r.id, uid, 'last_seen'));
     const canOnline = !b && (await privacy(r.id, uid, 'online'));
+    const canDp = !b && (await privacy(r.id, uid, 'dp'));
     const muted = !!(r.muted_until && new Date(r.muted_until).getTime() > Date.now());
     out.push({
       ...r,
-      dp: null,
+      dp: canDp ? dpPublicUrl(r.id, r.dp) : null,
       last_seen: canLast ? r.last_seen : null,
       last_seen_text: canLast ? r.last_seen : null,
+      last_read_at: mySettings?.read_receipts === false ? null : r.last_read_at,
       online: canOnline ? !!r.online : false,
       unread_count: Number(r.unread_count || 0),
       muted_until: muted ? r.muted_until : null,
@@ -484,7 +504,7 @@ async function chats(uid) {
   return out;
 }
 
-async function msgRow(r) {
+async function msgRow(r, hideReadReceipts = false) {
   let media = null;
   if (r.media_id) {
     const m = await one('SELECT id,mime,original_name,size,path FROM media WHERE id=$1', [r.media_id]);
@@ -515,7 +535,7 @@ async function msgRow(r) {
     pinned_at: r.pinned_at || null,
     pinned_by: r.pinned_by ? Number(r.pinned_by) : null,
     delivered_at: r.delivered_at || null,
-    read_at: r.read_at || null,
+    read_at: hideReadReceipts ? null : (r.read_at || null),
     reactions: await all(
       'SELECT r.user_id,r.emoji,u.name FROM reactions r JOIN users u ON u.id=r.user_id WHERE r.message_id=$1 ORDER BY r.created_at',
       [r.id]
@@ -573,8 +593,181 @@ async function contactIds(uid) {
 async function presenceFanout(uid, on) {
   for (const peer of await contactIds(uid)) {
     const p = await profile(uid, peer);
-    broadcast(peer, { type: 'presence', user_id: Number(uid), online: on, last_seen: on ? null : p?.last_seen || null });
+    broadcast(peer, {
+      type: 'presence',
+      user_id: Number(uid),
+      online: !!p?.online,
+      last_seen: p?.online ? null : p?.last_seen || null,
+    });
   }
+}
+
+async function saveSettings(uid, partial) {
+  const prev = await settings(uid);
+  const s = partial && typeof partial === 'object' ? partial : {};
+  const clamp = (n, fallback) => {
+    if (n === undefined || n === null) return fallback;
+    const v = Number(n);
+    return Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : fallback;
+  };
+  const vis = (val, fallback) => {
+    const v = String(val || '');
+    return ['everyone', 'contacts', 'nobody'].includes(v) ? v : fallback;
+  };
+  const density = ['compact', 'comfortable', 'cozy', 'spacious'].includes(String(s.message_density || ''))
+    ? String(s.message_density)
+    : prev.message_density || 'comfortable';
+  const theme = ['light', 'dark', 'system'].includes(String(s.theme || ''))
+    ? String(s.theme)
+    : prev.theme || 'light';
+  const wallpaper = s.wallpaper !== undefined ? String(s.wallpaper || 'classic').slice(0, 40) : (prev.wallpaper || 'classic');
+
+  const next = {
+    notifications: s.notifications !== undefined ? !!s.notifications : !!prev.notifications,
+    read_receipts: s.read_receipts !== undefined ? !!s.read_receipts : !!prev.read_receipts,
+    last_seen_visibility: vis(s.last_seen_visibility, prev.last_seen_visibility || 'everyone'),
+    dp_visibility: vis(s.dp_visibility, prev.dp_visibility || 'everyone'),
+    theme,
+    wallpaper,
+    typing_indicator: s.typing_indicator !== undefined ? !!s.typing_indicator : !!prev.typing_indicator,
+    enter_to_send: s.enter_to_send !== undefined ? !!s.enter_to_send : !!prev.enter_to_send,
+    compact_bubbles: s.compact_bubbles !== undefined ? !!s.compact_bubbles : !!prev.compact_bubbles,
+    glass_ui: s.glass_ui !== undefined ? !!s.glass_ui : prev.glass_ui !== false,
+    glass_intensity: clamp(s.glass_intensity, prev.glass_intensity ?? 70),
+    animations: s.animations !== undefined ? !!s.animations : prev.animations !== false,
+    message_density: density,
+    notification_preview: s.notification_preview !== undefined ? !!s.notification_preview : prev.notification_preview !== false,
+    notification_volume: clamp(s.notification_volume, prev.notification_volume ?? 70),
+    notification_vibrate: s.notification_vibrate !== undefined ? !!s.notification_vibrate : prev.notification_vibrate !== false,
+    online_visibility: vis(s.online_visibility, prev.online_visibility || 'everyone'),
+    status_visibility: vis(s.status_visibility, prev.status_visibility || 'everyone'),
+  };
+
+  await q(
+    `INSERT INTO settings(user_id,notifications,read_receipts,last_seen_visibility,dp_visibility,theme,wallpaper,typing_indicator,enter_to_send,compact_bubbles,glass_ui,glass_intensity,animations,message_density,notification_preview,notification_volume,notification_vibrate,online_visibility,status_visibility)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+     ON CONFLICT(user_id) DO UPDATE SET notifications=$2,read_receipts=$3,last_seen_visibility=$4,dp_visibility=$5,theme=$6,wallpaper=$7,typing_indicator=$8,enter_to_send=$9,compact_bubbles=$10,glass_ui=$11,glass_intensity=$12,animations=$13,message_density=$14,notification_preview=$15,notification_volume=$16,notification_vibrate=$17,online_visibility=$18,status_visibility=$19`,
+    [
+      uid,
+      next.notifications,
+      next.read_receipts,
+      next.last_seen_visibility,
+      next.dp_visibility,
+      next.theme,
+      next.wallpaper,
+      next.typing_indicator,
+      next.enter_to_send,
+      next.compact_bubbles,
+      next.glass_ui,
+      next.glass_intensity,
+      next.animations,
+      next.message_density,
+      next.notification_preview,
+      next.notification_volume,
+      next.notification_vibrate,
+      next.online_visibility,
+      next.status_visibility,
+    ]
+  );
+
+  const saved = await settings(uid);
+  if (
+    prev.online_visibility !== saved.online_visibility ||
+    prev.last_seen_visibility !== saved.last_seen_visibility
+  ) {
+    void presenceFanout(uid, userSockets(uid).size > 0).catch(() => {});
+  }
+  if (prev.dp_visibility !== saved.dp_visibility) {
+    void (async () => {
+      for (const peer of await contactIds(uid)) {
+        broadcast(peer, { type: 'profile:update', user: await profile(uid, peer) });
+      }
+    })().catch(() => {});
+  }
+  return saved;
+}
+
+async function fetchHistory(uid, to, { beforeId = 0, afterId = 0, limit = 40 } = {}) {
+  if (!to) return { messages: [], hasMore: false };
+  const cid = await conversation(uid, to);
+  const after = Number(afterId || 0);
+  const before = Number(beforeId || 0);
+  const lim = Math.max(10, Math.min(100, Number(limit || 40)));
+  const viewerSettings = await settings(uid);
+  const hideReadReceipts = viewerSettings?.read_receipts === false;
+
+  let rows;
+  let hasMore = false;
+  if (after > 0) {
+    rows = await all(
+      `SELECT m.*,r.delivered_at,r.read_at
+       FROM messages m LEFT JOIN message_receipts r ON r.message_id=m.id
+       WHERE m.conversation_id=$1 AND m.id>$2
+         AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user_id=$3)
+       ORDER BY m.id ASC LIMIT 200`,
+      [cid, after, uid]
+    );
+  } else if (before > 0) {
+    const fetched = await all(
+      `SELECT m.*,r.delivered_at,r.read_at
+       FROM messages m LEFT JOIN message_receipts r ON r.message_id=m.id
+       WHERE m.conversation_id=$1 AND m.id<$2
+         AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user_id=$3)
+       ORDER BY m.id DESC LIMIT $4`,
+      [cid, before, uid, lim + 1]
+    );
+    hasMore = fetched.length > lim;
+    rows = fetched.slice(0, lim).reverse();
+  } else {
+    const fetched = await all(
+      `SELECT m.*,r.delivered_at,r.read_at
+       FROM messages m LEFT JOIN message_receipts r ON r.message_id=m.id
+       WHERE m.conversation_id=$1
+         AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user_id=$2)
+       ORDER BY m.id DESC LIMIT $3`,
+      [cid, uid, lim + 1]
+    );
+    hasMore = fetched.length > lim;
+    rows = fetched.slice(0, lim).reverse();
+  }
+
+  const messages = [];
+  for (const r of rows) messages.push(await msgRow(r, hideReadReceipts));
+  return { messages, hasMore, beforeId: before || null, afterId: after || null };
+}
+
+async function saveDpFile(uid, tempOrChunks, isChunk = false) {
+  const name = `${uid}_${crypto.randomBytes(6).toString('hex')}.webp`;
+  const dest = path.join(MEDIA, name);
+  if (isChunk) {
+    const { dir, total } = tempOrChunks;
+    const out = fs.createWriteStream(dest);
+    for (let i = 0; i < total; i++) {
+      out.write(fs.readFileSync(path.join(dir, String(i))));
+      fs.unlinkSync(path.join(dir, String(i)));
+    }
+    await new Promise((r) => out.end(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  } else {
+    fs.renameSync(tempOrChunks.path, dest);
+  }
+  const prevUser = await one('SELECT dp FROM users WHERE id=$1', [uid]);
+  if (prevUser?.dp && !String(prevUser.dp).startsWith('/')) {
+    const oldFile = path.join(MEDIA, path.basename(String(prevUser.dp)));
+    if (oldFile !== dest && fs.existsSync(oldFile)) {
+      try { fs.unlinkSync(oldFile); } catch {}
+    }
+  }
+  await q('UPDATE users SET dp=$1,updated_at=now() WHERE id=$2', [name, uid]);
+  const dpUrl = dpPublicUrl(uid, name);
+  const selfUser = await userById(uid);
+  broadcast(uid, { type: 'profile', user: selfUser });
+  void (async () => {
+    for (const peer of await contactIds(uid)) {
+      broadcast(peer, { type: 'profile:update', user: await profile(uid, peer) });
+    }
+  })().catch(() => {});
+  return dpUrl;
 }
 
 async function statusList(uid) {
@@ -596,16 +789,18 @@ async function statusList(uid) {
     const canSeeDp = Number(r.user_id) === Number(uid) ? true : await privacy(r.user_id, uid, 'dp');
     const viewers =
       Number(r.user_id) === Number(uid)
-        ? await all(
-            'SELECT v.user_id,u.name,u.dp,v.viewed_at FROM status_views v JOIN users u ON u.id=v.user_id WHERE v.status_id=$1 ORDER BY v.viewed_at DESC',
-            [r.id]
-          )
+        ? (
+            await all(
+              'SELECT v.user_id,u.name,u.dp,v.viewed_at FROM status_views v JOIN users u ON u.id=v.user_id WHERE v.status_id=$1 ORDER BY v.viewed_at DESC',
+              [r.id]
+            )
+          ).map((v) => ({ ...v, dp: dpPublicUrl(v.user_id, v.dp) }))
         : [];
     out.push({
       ...r,
       id: Number(r.id),
       user_id: Number(r.user_id),
-      dp: canSeeDp ? absoluteUrl(r.dp) : null,
+      dp: canSeeDp ? dpPublicUrl(r.user_id, r.dp) : null,
       size: m ? Number(m.size) : null,
       media: m ? { ...m, size: Number(m.size), url: absoluteUrl('/api/media?id=' + encodeURIComponent(m.id)) } : null,
       viewers,
@@ -782,13 +977,13 @@ async function socketMessage(ws, p) {
   if (p.type === 'ping') return send(ws, { type: 'pong', ts: Date.now() });
   if (p.type === 'app:heartbeat') {
     m.lastBeat = Date.now();
-    m.visible = true;
+    if (typeof p.visible === 'boolean') m.visible = p.visible;
     return;
   }
   if (p.type === 'app:visibility') {
     const nowVisible = p.visible !== false;
     m.visible = nowVisible;
-    m.lastBeat = nowVisible ? Date.now() : 0;
+    m.lastBeat = Date.now();
     return;
   }
   if (p.type === 'sync') {
@@ -960,38 +1155,9 @@ async function socketMessage(ws, p) {
   }
 
   if (p.type === 'settings:set') {
-    const s = p.settings || {};
-    const clamp = (n) => Math.max(0, Math.min(100, Number.isFinite(Number(n)) ? Number(n) : 70));
-    const density = ['compact', 'comfortable', 'spacious'].includes(String(s.message_density || ''))
-      ? String(s.message_density)
-      : 'comfortable';
-    await q(
-      `INSERT INTO settings(user_id,notifications,read_receipts,last_seen_visibility,dp_visibility,theme,wallpaper,typing_indicator,enter_to_send,compact_bubbles,glass_ui,glass_intensity,animations,message_density,notification_preview,notification_volume,notification_vibrate,online_visibility,status_visibility)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-       ON CONFLICT(user_id) DO UPDATE SET notifications=$2,read_receipts=$3,last_seen_visibility=$4,dp_visibility=$5,theme=$6,wallpaper=$7,typing_indicator=$8,enter_to_send=$9,compact_bubbles=$10,glass_ui=$11,glass_intensity=$12,animations=$13,message_density=$14,notification_preview=$15,notification_volume=$16,notification_vibrate=$17,online_visibility=$18,status_visibility=$19`,
-      [
-        m.uid,
-        !!s.notifications,
-        !!s.read_receipts,
-        s.last_seen_visibility || 'everyone',
-        s.dp_visibility || 'everyone',
-        s.theme || 'light',
-        s.wallpaper || 'classic',
-        !!s.typing_indicator,
-        !!s.enter_to_send,
-        !!s.compact_bubbles,
-        s.glass_ui !== false,
-        clamp(s.glass_intensity),
-        s.animations !== false,
-        density,
-        s.notification_preview !== false,
-        clamp(s.notification_volume),
-        s.notification_vibrate !== false,
-        s.online_visibility || 'everyone',
-        s.status_visibility || 'everyone',
-      ]
-    );
-    return send(ws, { type: 'settings', request_id: p.request_id, settings: await settings(m.uid) });
+    const saved = await saveSettings(m.uid, p.settings || {});
+    broadcast(m.uid, { type: 'settings', settings: saved }, ws);
+    return send(ws, { type: 'settings', request_id: p.request_id, settings: saved });
   }
 
   if (p.type === 'profile:set') {
@@ -1055,7 +1221,12 @@ async function socketMessage(ws, p) {
   if (p.type === 'presence:subscribe') {
     for (const uid of Array.isArray(p.user_ids) ? p.user_ids : []) {
       const u = await profile(uid, m.uid);
-      send(ws, { type: 'presence', user_id: Number(uid), online: userSockets(uid).size > 0, last_seen: u?.last_seen || null });
+      send(ws, {
+        type: 'presence',
+        user_id: Number(uid),
+        online: !!u?.online,
+        last_seen: u?.online ? null : u?.last_seen || null,
+      });
     }
     return;
   }
@@ -1064,73 +1235,50 @@ async function socketMessage(ws, p) {
     const to = Number(p.user_id || 0);
     if (!to) return send(ws, { type: 'chat:read:done', user_id: to, updated: 0 });
     const cid = await conversation(m.uid, to);
+    const readerSettings = await settings(m.uid);
+    const senderSettings = await settings(to);
+    const allowBlueTicks = readerSettings?.read_receipts !== false && senderSettings?.read_receipts !== false;
     const changed = await all(
-      'SELECT mr.message_id FROM message_receipts mr JOIN messages msg ON msg.id=mr.message_id WHERE msg.conversation_id=$1 AND msg.receiver_id=$2 AND msg.sender_id=$3 AND mr.read_at IS NULL',
+      'SELECT mr.message_id FROM message_receipts mr JOIN messages msg ON msg.id=mr.message_id WHERE msg.conversation_id=$1 AND msg.receiver_id=$2 AND msg.sender_id=$3 AND mr.read_at IS NULL AND mr.local_read_at IS NULL',
       [cid, m.uid, to]
     );
-    const r = await q(
-      'UPDATE message_receipts mr SET delivered_at=COALESCE(mr.delivered_at,now()),read_at=now() FROM messages msg WHERE mr.message_id=msg.id AND msg.conversation_id=$1 AND msg.receiver_id=$2 AND msg.sender_id=$3 AND mr.read_at IS NULL',
-      [cid, m.uid, to]
-    );
-    for (const x of changed) broadcast(to, { type: 'read', message_id: Number(x.message_id), read_at: now(), delivered_at: null });
+    const r = allowBlueTicks
+      ? await q(
+          'UPDATE message_receipts mr SET delivered_at=COALESCE(mr.delivered_at,now()),read_at=now() FROM messages msg WHERE mr.message_id=msg.id AND msg.conversation_id=$1 AND msg.receiver_id=$2 AND msg.sender_id=$3 AND mr.read_at IS NULL AND mr.local_read_at IS NULL',
+          [cid, m.uid, to]
+        )
+      : await q(
+          'UPDATE message_receipts mr SET delivered_at=COALESCE(mr.delivered_at,now()),local_read_at=now() FROM messages msg WHERE mr.message_id=msg.id AND msg.conversation_id=$1 AND msg.receiver_id=$2 AND msg.sender_id=$3 AND mr.read_at IS NULL AND mr.local_read_at IS NULL',
+          [cid, m.uid, to]
+        );
+    const ts = now();
+    if (allowBlueTicks) {
+      for (const x of changed) broadcast(to, { type: 'read', message_id: Number(x.message_id), read_at: ts, delivered_at: null });
+      broadcast(to, { type: 'chat:list', chats: await chats(to) });
+    } else {
+      for (const x of changed) broadcast(to, { type: 'delivered', message_id: Number(x.message_id), delivered_at: ts, read_at: null });
+      broadcast(to, { type: 'chat:list', chats: await chats(to) });
+    }
     send(ws, { type: 'chat:read:done', user_id: to, updated: r.rowCount || 0 });
-    broadcast(to, { type: 'chat:list', chats: await chats(to) });
     send(ws, { type: 'chat:list', chats: await chats(m.uid) });
     return;
   }
 
   if (p.type === 'history') {
     const to = Number(p.user_id || 0);
-    const cid = await conversation(m.uid, to);
-    const after = Number(p.after_id || 0);
-    const before = Number(p.before_id || 0);
-    const limit = Math.max(10, Math.min(100, Number(p.limit || 40)));
-
-    let rows;
-    let hasMore = false;
-    if (after > 0) {
-      rows = await all(
-        `SELECT m.*,r.delivered_at,r.read_at
-         FROM messages m LEFT JOIN message_receipts r ON r.message_id=m.id
-         WHERE m.conversation_id=$1 AND m.id>$2
-           AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user_id=$3)
-         ORDER BY m.id ASC LIMIT 200`,
-        [cid, after, m.uid]
-      );
-    } else if (before > 0) {
-      const fetched = await all(
-        `SELECT m.*,r.delivered_at,r.read_at
-         FROM messages m LEFT JOIN message_receipts r ON r.message_id=m.id
-         WHERE m.conversation_id=$1 AND m.id<$2
-           AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user_id=$3)
-         ORDER BY m.id DESC LIMIT $4`,
-        [cid, before, m.uid, limit + 1]
-      );
-      hasMore = fetched.length > limit;
-      rows = fetched.slice(0, limit).reverse();
-    } else {
-      const fetched = await all(
-        `SELECT m.*,r.delivered_at,r.read_at
-         FROM messages m LEFT JOIN message_receipts r ON r.message_id=m.id
-         WHERE m.conversation_id=$1
-           AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user_id=$2)
-         ORDER BY m.id DESC LIMIT $3`,
-        [cid, m.uid, limit + 1]
-      );
-      hasMore = fetched.length > limit;
-      rows = fetched.slice(0, limit).reverse();
-    }
-
-    const messages = [];
-    for (const r of rows) messages.push(await msgRow(r));
+    const hist = await fetchHistory(m.uid, to, {
+      beforeId: p.before_id || p.before || 0,
+      afterId: p.after_id || p.after || 0,
+      limit: p.limit || 40,
+    });
     return send(ws, {
       type: 'history',
       request_id: p.request_id,
       user_id: to,
-      before_id: before || null,
-      after_id: after || null,
-      has_more: hasMore,
-      messages,
+      before_id: hist.beforeId,
+      after_id: hist.afterId,
+      has_more: hist.hasMore,
+      messages: hist.messages,
     });
   }
 
@@ -1155,21 +1303,36 @@ async function socketMessage(ws, p) {
     return send(ws, { type: 'messages:search', request_id: p.request_id, user_id: to, q: term, messages });
   }
 
-  if (p.type === 'delivered' || p.type === 'read') {
+  if (p.type === 'delivered' || p.type === 'read' || p.type === 'msg:ack') {
+    const kind = p.type === 'read' ? 'read' : 'delivered';
     const mid = Number(p.message_id || 0);
     const msg = await one('SELECT sender_id,receiver_id FROM messages WHERE id=$1', [mid]);
     if (!msg || Number(msg.receiver_id) !== m.uid) {
       return send(ws, { type: 'error', request_id: p.request_id, error: 'Not allowed' });
     }
-    if (p.type === 'read' && !m.visible) return;
+    if (kind === 'read' && !m.visible) return;
     const ts = now();
-    if (p.type === 'read') {
-      await q('UPDATE message_receipts SET delivered_at=COALESCE(delivered_at,$1),read_at=COALESCE(read_at,$1) WHERE message_id=$2', [ts, mid]);
+    let emitType = kind;
+    if (kind === 'read') {
+      const readerSettings = await settings(m.uid);
+      const senderSettings = await settings(msg.sender_id);
+      const allowBlueTicks = readerSettings?.read_receipts !== false && senderSettings?.read_receipts !== false;
+      if (allowBlueTicks) {
+        await q('UPDATE message_receipts SET delivered_at=COALESCE(delivered_at,$1),read_at=COALESCE(read_at,$1) WHERE message_id=$2', [ts, mid]);
+      } else {
+        await q('UPDATE message_receipts SET delivered_at=COALESCE(delivered_at,$1),local_read_at=COALESCE(local_read_at,$1) WHERE message_id=$2', [ts, mid]);
+        emitType = 'delivered';
+      }
     } else {
       await q('UPDATE message_receipts SET delivered_at=COALESCE(delivered_at,$1) WHERE message_id=$2', [ts, mid]);
     }
     const r = await one('SELECT delivered_at,read_at FROM message_receipts WHERE message_id=$1', [mid]);
-    const packet = { type: p.type, message_id: mid, delivered_at: r.delivered_at || null, read_at: r.read_at || null };
+    const packet = {
+      type: emitType,
+      message_id: mid,
+      delivered_at: r.delivered_at || null,
+      read_at: emitType === 'read' ? (r.read_at || null) : null,
+    };
     broadcast(msg.sender_id, packet);
     return send(ws, packet);
   }
@@ -1182,7 +1345,7 @@ async function socketMessage(ws, p) {
         to,
         String(p.body || '').trim(),
         Number(p.reply_to_id || 0) || null,
-        p.media?.id || null
+        p.media_id || p.media?.id || null
       );
       await deliverSavedMessage(ws, m.uid, to, message, p.request_id);
     } catch (e) {
@@ -1331,6 +1494,7 @@ async function socketMessage(ws, p) {
     if (p.blocked) await q('INSERT INTO blocks(user_id,blocked_user_id) VALUES($1,$2) ON CONFLICT DO NOTHING', [m.uid, to]);
     else await q('DELETE FROM blocks WHERE user_id=$1 AND blocked_user_id=$2', [m.uid, to]);
     send(ws, { type: 'block', request_id: p.request_id, user_id: to, blocked: !!p.blocked });
+    send(ws, { type: 'chat:list', chats: await chats(m.uid) });
     return;
   }
 
@@ -1395,10 +1559,11 @@ async function socketMessage(ws, p) {
       'INSERT INTO hidden_messages(message_id,user_id) SELECT m.id,$1 FROM messages m WHERE (m.sender_id=$1 OR m.receiver_id=$1) ON CONFLICT DO NOTHING',
       [m.uid]
     );
+    send(ws, { type: 'chat:list', chats: await chats(m.uid) });
     return send(ws, { type: 'clear-chats:done', request_id: p.request_id });
   }
 
-  if (p.type === 'clear-chat') {
+  if (p.type === 'clear-chat' || p.type === 'chat:clear') {
     const to = Number(p.user_id);
     const c = await one(
       'SELECT c.id FROM conversations c JOIN conversation_members a ON a.conversation_id=c.id AND a.user_id=$1 JOIN conversation_members b ON b.conversation_id=c.id AND b.user_id=$2',
@@ -1415,7 +1580,9 @@ async function socketMessage(ws, p) {
       }
       await q('DELETE FROM messages WHERE conversation_id=$1', [c.id]);
       broadcast(to, { type: 'conversation:cleared', user_id: m.uid });
+      broadcast(to, { type: 'chat:list', chats: await chats(to) });
     }
+    send(ws, { type: 'chat:list', chats: await chats(m.uid) });
     return send(ws, { type: 'clear-chats:done', request_id: p.request_id });
   }
 }
@@ -1448,7 +1615,7 @@ async function handleApi(req, res, url) {
       );
       await q('INSERT INTO settings(user_id) VALUES($1)', [user.id]);
       const session = await loginUser(user, req, res);
-      user.dp = null;
+      user.dp = dpPublicUrl(user.id, user.dp);
       return json(res, 200, { ok: true, user, access_token: session.token });
     }
     if (!phone) return json(res, 400, { ok: false, error: 'Phone / User ID is required' });
@@ -1459,7 +1626,7 @@ async function handleApi(req, res, url) {
     const session = await loginUser(user, req, res);
     return json(res, 200, {
       ok: true,
-      user: { id: user.id, phone: user.phone, name: user.name, dp: null, last_seen: user.last_seen },
+      user: { id: user.id, phone: user.phone, name: user.name, dp: dpPublicUrl(user.id, user.dp), last_seen: user.last_seen },
       access_token: session.token,
     });
   }
@@ -1506,12 +1673,30 @@ async function handleApi(req, res, url) {
     return json(res, 200, { ok: true, iceServers });
   }
   if (u === '/api/search') {
-    const term = String(data.q || '').trim();
+    const term = String(url.searchParams.get('q') ?? data.q ?? '').trim();
     const rows = await all(
-      'SELECT id,phone,name,NULL::text AS dp FROM users WHERE id<>$1 AND (phone ILIKE $2 OR name ILIKE $2) ORDER BY name LIMIT 50',
+      'SELECT id,phone,name,dp FROM users WHERE id<>$1 AND (phone ILIKE $2 OR name ILIKE $2) ORDER BY name LIMIT 50',
       [uid, '%' + term + '%']
     );
-    return json(res, 200, { ok: true, users: rows });
+    const users = [];
+    for (const r of rows) {
+      const isBlocked = (await blocked(uid, r.id)) || (await blocked(r.id, uid));
+      const canDp = !isBlocked && (await privacy(r.id, uid, 'dp'));
+      users.push({ id: r.id, phone: r.phone, name: r.name, dp: canDp ? dpPublicUrl(r.id, r.dp) : null });
+    }
+    return json(res, 200, { ok: true, users });
+  }
+  if (u === '/api/chats') {
+    return json(res, 200, { ok: true, chats: await chats(uid) });
+  }
+  if (u === '/api/messages') {
+    const to = Number(url.searchParams.get('user_id') || data.user_id || 0);
+    if (!to) return json(res, 400, { ok: false, error: 'user_id is required' });
+    const beforeId = Number(url.searchParams.get('before') || url.searchParams.get('before_id') || 0);
+    const afterId = Number(url.searchParams.get('after') || url.searchParams.get('after_id') || 0);
+    const limit = Number(url.searchParams.get('limit') || 40);
+    const hist = await fetchHistory(uid, to, { beforeId, afterId, limit });
+    return json(res, 200, { ok: true, messages: hist.messages, has_more: hist.hasMore });
   }
   if (u === '/api/invite') {
     const phone = String(data.phone || '').trim();
@@ -1519,46 +1704,178 @@ async function handleApi(req, res, url) {
   }
   if (u === '/api/settings') {
     if (req.method === 'GET') return json(res, 200, { ok: true, settings: await settings(uid) });
-    const s = data || {};
-    const clamp = (n) => Math.max(0, Math.min(100, Number.isFinite(Number(n)) ? Number(n) : 70));
-    const density = ['compact', 'comfortable', 'spacious'].includes(String(s.message_density || ''))
-      ? String(s.message_density)
-      : 'comfortable';
-    await q(
-      `INSERT INTO settings(user_id,notifications,read_receipts,last_seen_visibility,dp_visibility,theme,wallpaper,typing_indicator,enter_to_send,compact_bubbles,glass_ui,glass_intensity,animations,message_density,notification_preview,notification_volume,notification_vibrate,online_visibility,status_visibility)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-       ON CONFLICT(user_id) DO UPDATE SET notifications=$2,read_receipts=$3,last_seen_visibility=$4,dp_visibility=$5,theme=$6,wallpaper=$7,typing_indicator=$8,enter_to_send=$9,compact_bubbles=$10,glass_ui=$11,glass_intensity=$12,animations=$13,message_density=$14,notification_preview=$15,notification_volume=$16,notification_vibrate=$17,online_visibility=$18,status_visibility=$19`,
-      [
-        uid,
-        !!s.notifications,
-        !!s.read_receipts,
-        s.last_seen_visibility || 'everyone',
-        s.dp_visibility || 'everyone',
-        s.theme || 'light',
-        s.wallpaper || 'classic',
-        !!s.typing_indicator,
-        !!s.enter_to_send,
-        !!s.compact_bubbles,
-        s.glass_ui !== false,
-        clamp(s.glass_intensity),
-        s.animations !== false,
-        density,
-        s.notification_preview !== false,
-        clamp(s.notification_volume),
-        s.notification_vibrate !== false,
-        s.online_visibility || 'everyone',
-        s.status_visibility || 'everyone',
-      ]
-    );
-    return json(res, 200, { ok: true, settings: await settings(uid) });
+    const saved = await saveSettings(uid, data);
+    broadcast(uid, { type: 'settings', settings: saved });
+    return json(res, 200, { ok: true, settings: saved });
   }
   if (u === '/api/profile') {
+    if (req.method === 'GET') {
+      const targetId = Number(url.searchParams.get('user_id') || 0);
+      const user = targetId && targetId !== Number(uid) ? await profile(targetId, uid) : await userById(uid);
+      if (!user) return json(res, 404, { ok: false, error: 'User not found' });
+      return json(res, 200, { ok: true, user });
+    }
+    const newName = String(data.name || '').trim();
+    if (data.name !== undefined) {
+      if (!newName || newName.length > 60) return json(res, 400, { ok: false, error: 'Invalid name' });
+      await q('UPDATE users SET name=$1,updated_at=now() WHERE id=$2', [newName, uid]);
+    }
     const user = await userById(uid);
-    if (data.name) {
-      await q('UPDATE users SET name=$1,updated_at=now() WHERE id=$2', [String(data.name).trim(), uid]);
-      user.name = String(data.name).trim();
+    broadcast(uid, { type: 'profile', user });
+    for (const peer of await contactIds(uid)) {
+      broadcast(peer, { type: 'profile:update', user: await profile(uid, peer) });
     }
     return json(res, 200, { ok: true, user });
+  }
+  if (u === '/api/device/register') {
+    const token = String(data.token || '').trim();
+    if (!token) return json(res, 400, { ok: false, error: 'Device token required' });
+    await q(
+      'INSERT INTO devices(user_id,token,device_id,user_agent) VALUES($1,$2,$3,$4) ON CONFLICT(token) DO UPDATE SET user_id=$1,device_id=$3,user_agent=$4,updated_at=now()',
+      [uid, token, String(data.device_id || '').slice(0, 100), String(req.headers['user-agent'] || '').slice(0, 500)]
+    );
+    return json(res, 200, { ok: true });
+  }
+  if (u === '/api/status') {
+    if (req.method === 'GET') {
+      return json(res, 200, { ok: true, statuses: await statusList(uid) });
+    }
+    const bodyText = String(data.body || '').trim().slice(0, 700);
+    const mediaId = data.media_id ? String(data.media_id) : null;
+    if (!bodyText && !mediaId) return json(res, 400, { ok: false, error: 'Status is empty' });
+    if (mediaId) {
+      const mm = await one('SELECT id,owner_id,message_id FROM media WHERE id=$1', [mediaId]);
+      if (!mm || Number(mm.owner_id) !== Number(uid) || mm.message_id) {
+        return json(res, 400, { ok: false, error: 'Invalid status media' });
+      }
+    }
+    await one('INSERT INTO statuses(user_id,body,media_id) VALUES($1,$2,$3) RETURNING id', [uid, bodyText, mediaId]);
+    const list = await statusList(uid);
+    broadcast(uid, { type: 'status:list', statuses: list });
+    for (const peer of await contactIds(uid)) {
+      broadcast(peer, { type: 'status:update', statuses: await statusList(peer) });
+    }
+    return json(res, 200, { ok: true, statuses: list });
+  }
+  if (u === '/api/status/like') {
+    const sid = Number(data.status_id || 0);
+    const st = await one('SELECT user_id FROM statuses WHERE id=$1 AND expires_at>now()', [sid]);
+    if (!st) return json(res, 404, { ok: false, error: 'Status not found' });
+    if (Number(st.user_id) !== Number(uid) && ((await blocked(st.user_id, uid)) || (await blocked(uid, st.user_id)))) {
+      return json(res, 403, { ok: false, error: 'Status unavailable' });
+    }
+    if (data.liked !== false) {
+      await q('INSERT INTO status_likes(status_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING', [sid, uid]);
+    } else {
+      await q('DELETE FROM status_likes WHERE status_id=$1 AND user_id=$2', [sid, uid]);
+    }
+    const list = await statusList(uid);
+    broadcast(uid, { type: 'status:list', statuses: list });
+    if (Number(st.user_id) !== Number(uid)) {
+      broadcast(Number(st.user_id), { type: 'status:update', statuses: await statusList(Number(st.user_id)) });
+    }
+    return json(res, 200, { ok: true, statuses: list });
+  }
+  if (u === '/api/status/view') {
+    const sid = Number(data.status_id || 0);
+    const st = await one('SELECT user_id FROM statuses WHERE id=$1 AND expires_at>now()', [sid]);
+    if (!st) return json(res, 404, { ok: false, error: 'Status not found' });
+    if (Number(st.user_id) !== Number(uid) && ((await blocked(st.user_id, uid)) || (await blocked(uid, st.user_id)))) {
+      return json(res, 403, { ok: false, error: 'Status unavailable' });
+    }
+    await q('INSERT INTO status_views(status_id,user_id) VALUES($1,$2) ON CONFLICT DO UPDATE SET viewed_at=now()', [sid, uid]);
+    const list = await statusList(uid);
+    broadcast(uid, { type: 'status:list', statuses: list });
+    if (Number(st.user_id) !== Number(uid)) {
+      broadcast(Number(st.user_id), { type: 'status:update', statuses: await statusList(Number(st.user_id)) });
+    }
+    return json(res, 200, { ok: true, statuses: list });
+  }
+  if (u === '/api/status/delete') {
+    const sid = Number(data.status_id || 0);
+    const st = await one('SELECT media_id FROM statuses WHERE id=$1 AND user_id=$2', [sid, uid]);
+    if (st?.media_id) {
+      const md = await one('SELECT path FROM media WHERE id=$1', [st.media_id]);
+      if (md?.path) try { fs.unlinkSync(md.path); } catch {}
+      await q('DELETE FROM media WHERE id=$1', [st.media_id]);
+    }
+    await q('DELETE FROM statuses WHERE id=$1 AND user_id=$2', [sid, uid]);
+    const list = await statusList(uid);
+    broadcast(uid, { type: 'status:list', statuses: list });
+    return json(res, 200, { ok: true, statuses: list });
+  }
+  if (u === '/api/reaction') {
+    const mid = Number(data.message_id || 0);
+    const emoji = String(data.emoji || '');
+    const mm = await one('SELECT sender_id,receiver_id FROM messages WHERE id=$1 AND (sender_id=$2 OR receiver_id=$2)', [mid, uid]);
+    if (!mm) return json(res, 403, { ok: false, error: 'Not allowed' });
+    if (emoji) {
+      await q(
+        'INSERT INTO reactions(message_id,user_id,emoji) VALUES($1,$2,$3) ON CONFLICT(message_id,user_id) DO UPDATE SET emoji=$3,created_at=now()',
+        [mid, uid, emoji]
+      );
+    } else {
+      await q('DELETE FROM reactions WHERE message_id=$1 AND user_id=$2', [mid, uid]);
+    }
+    const rs = await all(
+      'SELECT r.user_id,r.emoji,u.name FROM reactions r JOIN users u ON u.id=r.user_id WHERE r.message_id=$1',
+      [mid]
+    );
+    const pack = { type: 'reaction:update', message_id: mid, reactions: rs };
+    broadcast(mm.sender_id, pack);
+    broadcast(mm.receiver_id, pack);
+    return json(res, 200, { ok: true, message_id: mid, reactions: rs });
+  }
+  if (u === '/api/block' || u === '/api/unblock') {
+    const to = Number(data.user_id || 0);
+    if (!to) return json(res, 400, { ok: false, error: 'user_id is required' });
+    const shouldBlock = u === '/api/block' ? data.blocked !== false : false;
+    if (shouldBlock) {
+      await q('INSERT INTO blocks(user_id,blocked_user_id) VALUES($1,$2) ON CONFLICT DO NOTHING', [uid, to]);
+    } else {
+      await q('DELETE FROM blocks WHERE user_id=$1 AND blocked_user_id=$2', [uid, to]);
+    }
+    broadcast(uid, { type: 'block', user_id: to, blocked: shouldBlock });
+    broadcast(uid, { type: 'chat:list', chats: await chats(uid) });
+    return json(res, 200, { ok: true, user_id: to, blocked: shouldBlock });
+  }
+  if (u === '/api/sessions') {
+    const auth = String(req.headers.authorization || '');
+    const bearer = /^Bearer\s+(.+)$/i.exec(auth);
+    const curTok = (bearer?.[1] || parseCookies(req).sid || '').trim();
+    const curHash = curTok ? crypto.createHash('sha256').update(curTok).digest('hex') : '';
+    const rows = await all(
+      'SELECT token_hash,created_at,expires_at,user_agent FROM sessions WHERE user_id=$1 AND expires_at>now() ORDER BY created_at DESC',
+      [uid]
+    );
+    return json(res, 200, {
+      ok: true,
+      sessions: rows.map((s) => ({
+        created_at: s.created_at,
+        expires_at: s.expires_at,
+        user_agent: s.user_agent || 'Unknown device',
+        current: s.token_hash === curHash,
+      })),
+    });
+  }
+  if (u === '/api/sessions/revoke') {
+    const auth = String(req.headers.authorization || '');
+    const bearer = /^Bearer\s+(.+)$/i.exec(auth);
+    const curTok = (bearer?.[1] || parseCookies(req).sid || '').trim();
+    const curHash = curTok ? crypto.createHash('sha256').update(curTok).digest('hex') : '';
+    await q('DELETE FROM sessions WHERE user_id=$1 AND token_hash<>$2', [uid, curHash]);
+    return json(res, 200, { ok: true });
+  }
+  if (u === '/api/account/delete') {
+    const user = await one('SELECT password_hash FROM users WHERE id=$1', [uid]);
+    if (!user || !(await bcrypt.compare(String(data.password || ''), user.password_hash))) {
+      return json(res, 400, { ok: false, error: 'Incorrect password' });
+    }
+    const files = await all('SELECT path FROM media WHERE owner_id=$1', [uid]);
+    await q('DELETE FROM users WHERE id=$1', [uid]);
+    for (const f of files) try { if (f.path && fs.existsSync(f.path)) fs.unlinkSync(f.path); } catch {}
+    setCookie(res, 'sid', '', 0, req);
+    return json(res, 200, { ok: true });
   }
   if (u === '/api/report-client-error') {
     await q('INSERT INTO client_errors(user_id,kind,message,stack,context) VALUES($1,$2,$3,$4,$5)', [
@@ -1601,12 +1918,21 @@ async function handleApi(req, res, url) {
     for (const c of cs) {
       for (const ph of c.phones || []) {
         const phone = String(ph).replace(/\s+/g, '');
-        const r = await one('SELECT id,phone,name,NULL::text AS dp FROM users WHERE phone=$1', [phone]);
-        out.push(
-          r
-            ? { ...r, registered: true, contact_name: c.name?.[0] || '' }
-            : { phone, registered: false, contact_name: c.name?.[0] || '' }
-        );
+        const r = await one('SELECT id,phone,name,dp FROM users WHERE phone=$1', [phone]);
+        if (r) {
+          const isBlocked = (await blocked(uid, r.id)) || (await blocked(r.id, uid));
+          const canDp = !isBlocked && (await privacy(r.id, uid, 'dp'));
+          out.push({
+            id: r.id,
+            phone: r.phone,
+            name: r.name,
+            dp: canDp ? dpPublicUrl(r.id, r.dp) : null,
+            registered: true,
+            contact_name: c.name?.[0] || '',
+          });
+        } else {
+          out.push({ phone, registered: false, contact_name: c.name?.[0] || '' });
+        }
       }
     }
     return json(res, 200, { ok: true, contacts: out });
@@ -1728,6 +2054,45 @@ async function mediaApi(req, res, url) {
     });
   }
 
+  if (url.pathname === '/api/media/upload' && req.method === 'POST') {
+    const { fields, file } = await multipart(req);
+    if (!file) return json(res, 400, { ok: false, error: 'Media file missing' });
+    const mediaId = id();
+    const finalPath = path.join(MEDIA, mediaId);
+    fs.renameSync(file.path, finalPath);
+    const st = fs.statSync(finalPath);
+    const mime = String(fields.mime || file.mime || 'application/octet-stream');
+    const origName = String(fields.name || file.name || 'file').slice(0, 255);
+    await q('INSERT INTO media(id,owner_id,mime,original_name,size,path) VALUES($1,$2,$3,$4,$5,$6)', [
+      mediaId,
+      uid,
+      mime,
+      origName,
+      st.size,
+      finalPath,
+    ]);
+    const mediaUrl = absoluteUrl('/api/media?id=' + encodeURIComponent(mediaId));
+    return json(res, 200, {
+      ok: true,
+      id: mediaId,
+      url: mediaUrl,
+      media: {
+        id: mediaId,
+        mime,
+        original_name: origName,
+        size: st.size,
+        url: mediaUrl,
+      },
+    });
+  }
+
+  if (url.pathname === '/api/dp-upload' && req.method === 'POST') {
+    const { file } = await multipart(req);
+    if (!file) return json(res, 400, { ok: false, error: 'Image missing' });
+    const dpUrl = await saveDpFile(uid, file, false);
+    return json(res, 200, { ok: true, dp: dpUrl });
+  }
+
   if (url.pathname === '/api/dp-chunk' && req.method === 'POST') {
     const { fields, file } = await multipart(req);
     if (!file) return json(res, 400, { ok: false, error: 'Image missing' });
@@ -1737,18 +2102,8 @@ async function mediaApi(req, res, url) {
     fs.renameSync(file.path, path.join(dir, String(idx)));
     const total = Number(fields.total || 1);
     if (fs.readdirSync(dir).filter((x) => /^\d+$/.test(x)).length < total) return json(res, 200, { ok: true, complete: false });
-    const name = `${uid}_${crypto.randomBytes(6).toString('hex')}.webp`;
-    const dest = path.join(MEDIA, name);
-    const out = fs.createWriteStream(dest);
-    for (let i = 0; i < total; i++) {
-      out.write(fs.readFileSync(path.join(dir, String(i))));
-      fs.unlinkSync(path.join(dir, String(i)));
-    }
-    await new Promise((r) => out.end(r));
-    fs.rmSync(dir, { recursive: true, force: true });
-    const publicPath = '/api/dp?id=' + encodeURIComponent(uid);
-    await q('UPDATE users SET dp=$1,updated_at=now() WHERE id=$2', [publicPath, uid]);
-    return json(res, 200, { ok: true, complete: true, dp: publicPath });
+    const dpUrl = await saveDpFile(uid, { dir, total }, true);
+    return json(res, 200, { ok: true, complete: true, dp: dpUrl });
   }
 
   if (url.pathname === '/api/dp' && req.method === 'GET') {
@@ -1760,9 +2115,20 @@ async function mediaApi(req, res, url) {
       if ((await blocked(target.id, uid)) || (await blocked(uid, target.id))) return json(res, 404, { ok: false, error: 'Not found' });
       if (!(await privacy(target.id, uid, 'dp'))) return json(res, 404, { ok: false, error: 'Not found' });
     }
-    const fileName = path.basename(String(target.dp));
-    const filePath = path.join(MEDIA, fileName);
-    if (!fileName || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    let filePath = null;
+    if (!String(target.dp).startsWith('/')) {
+      const candidate = path.join(MEDIA, path.basename(String(target.dp)));
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) filePath = candidate;
+    } else {
+      const prefix = `${target.id}_`;
+      const matches = fs
+        .readdirSync(MEDIA)
+        .filter((f) => f.startsWith(prefix))
+        .map((f) => ({ fp: path.join(MEDIA, f), mtime: fs.statSync(path.join(MEDIA, f)).mtimeMs }))
+        .sort((a, b) => b.mtime - a.mtime);
+      if (matches.length && fs.statSync(matches[0].fp).isFile()) filePath = matches[0].fp;
+    }
+    if (!filePath) {
       return json(res, 404, { ok: false, error: 'Profile photo missing' });
     }
     res.writeHead(200, {
@@ -2073,6 +2439,20 @@ const authLimiter = rateLimit({
   legacyHeaders: false,
   message: { ok: false, error: 'Too many attempts. Please try again in a few minutes.' },
 });
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, error: 'Too many login attempts. Please try again in 15 minutes.' },
+});
+const registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 3,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, error: 'Too many registration attempts. Please try again in an hour.' },
+});
 const searchLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 60,
@@ -2081,6 +2461,8 @@ const searchLimiter = rateLimit({
   message: { ok: false, error: 'Search rate limit exceeded. Slow down a bit.' },
 });
 
+app.use('/api/login', loginLimiter);
+app.use('/api/register', registerLimiter);
 app.use(['/api/login', '/api/register', '/api/forgot-device', '/admin-api/login'], authLimiter);
 app.use('/api/search', searchLimiter);
 

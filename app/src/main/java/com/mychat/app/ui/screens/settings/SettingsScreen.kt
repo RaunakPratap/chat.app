@@ -1,6 +1,9 @@
 package com.mychat.app.ui.screens.settings
 
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -24,8 +27,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.imageLoader
+import com.mychat.app.model.SessionInfo
 import com.mychat.app.model.User
 import com.mychat.app.model.UserSettings
 import com.mychat.app.ui.components.UserAvatar
@@ -45,10 +52,42 @@ fun SettingsScreen(
     shakeToDeleteEnabled: Boolean = true,
     shakeDeleteMode: String = "current",
     shakeSensitivity: String = "medium",
-    onUpdateShakeSettings: (enabled: Boolean, mode: String, sensitivity: String) -> Unit = { _, _, _ -> }
+    onUpdateShakeSettings: (enabled: Boolean, mode: String, sensitivity: String) -> Unit = { _, _, _ -> },
+    appLockEnabled: Boolean = false,
+    hasAppLockPin: Boolean = false,
+    onSetAppLock: (enabled: Boolean, pin: String?) -> Unit = { _, _ -> },
+    incognitoKeyboard: Boolean = false,
+    onToggleIncognitoKeyboard: (Boolean) -> Unit = {},
+    onUpdateName: (String) -> Unit = {},
+    onChangePassword: suspend (String, String) -> Pair<Boolean, String?> = { _, _ -> Pair(false, null) },
+    onLoadSessions: suspend () -> List<SessionInfo> = { emptyList() },
+    onRevokeOtherSessions: suspend () -> Boolean = { false },
+    onDeleteAccount: suspend (String) -> Pair<Boolean, String?> = { Pair(false, null) }
 ) {
     val accent = Color(0xFF0B8C72)
     var showLogoutConfirm by remember { mutableStateOf(false) }
+    var showEditNameDialog by remember { mutableStateOf(false) }
+    var editNameText by remember { mutableStateOf(myUser?.displayName ?: "") }
+    var showPinSetupDialog by remember { mutableStateOf(false) }
+    var newPinText by remember { mutableStateOf("") }
+    var pinSetupError by remember { mutableStateOf<String?>(null) }
+
+    var showChangePassDialog by remember { mutableStateOf(false) }
+    var curPassText by remember { mutableStateOf("") }
+    var newPassText by remember { mutableStateOf("") }
+    var changePassError by remember { mutableStateOf<String?>(null) }
+
+    var showSessionsDialog by remember { mutableStateOf(false) }
+    var sessionsList by remember { mutableStateOf<List<SessionInfo>>(emptyList()) }
+    var sessionsLoading by remember { mutableStateOf(false) }
+
+    var showDeleteAccountDialog by remember { mutableStateOf(false) }
+    var deletePassText by remember { mutableStateOf("") }
+    var deleteAccountError by remember { mutableStateOf<String?>(null) }
+
+    var infoDialogTitle by remember { mutableStateOf<String?>(null) }
+    var infoDialogBody by remember { mutableStateOf("") }
+
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -91,6 +130,220 @@ fun SettingsScreen(
                 TextButton(onClick = { showLogoutConfirm = false }) { Text("Cancel") }
             },
             shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    if (showEditNameDialog) {
+        AlertDialog(
+            onDismissRequest = { showEditNameDialog = false },
+            title = { Text("Edit Display Name", fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = editNameText,
+                    onValueChange = { editNameText = it },
+                    label = { Text("Display Name") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp)
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onUpdateName(editNameText)
+                        showEditNameDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accent),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditNameDialog = false }) { Text("Cancel") }
+            },
+            shape = RoundedCornerShape(22.dp)
+        )
+    }
+
+    if (showPinSetupDialog) {
+        AlertDialog(
+            onDismissRequest = { showPinSetupDialog = false; newPinText = ""; pinSetupError = null },
+            title = { Text("Set 4-Digit App Lock PIN", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Choose a 4-digit PIN (stored securely as a salted SHA-256 hash).", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    OutlinedTextField(
+                        value = newPinText,
+                        onValueChange = { if (it.length <= 4 && it.all { ch -> ch.isDigit() }) { newPinText = it; pinSetupError = null } },
+                        label = { Text("4-Digit PIN") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    pinSetupError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (newPinText.length != 4) {
+                            pinSetupError = "PIN must be exactly 4 digits."
+                        } else {
+                            onSetAppLock(true, newPinText)
+                            newPinText = ""
+                            pinSetupError = null
+                            showPinSetupDialog = false
+                            scope.launch { snackbarHostState.showSnackbar("App Lock enabled") }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accent)
+                ) { Text("Save PIN") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPinSetupDialog = false; newPinText = ""; pinSetupError = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showChangePassDialog) {
+        AlertDialog(
+            onDismissRequest = { showChangePassDialog = false; changePassError = null },
+            title = { Text("Change Password", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = curPassText,
+                        onValueChange = { curPassText = it; changePassError = null },
+                        label = { Text("Current Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation()
+                    )
+                    OutlinedTextField(
+                        value = newPassText,
+                        onValueChange = { newPassText = it; changePassError = null },
+                        label = { Text("New Password (min 6 chars)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation()
+                    )
+                    changePassError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (newPassText.length < 6) {
+                            changePassError = "New password must be at least 6 characters."
+                            return@Button
+                        }
+                        scope.launch {
+                            val (ok, err) = onChangePassword(curPassText, newPassText)
+                            if (ok) {
+                                curPassText = ""
+                                newPassText = ""
+                                showChangePassDialog = false
+                                snackbarHostState.showSnackbar("Password updated")
+                            } else {
+                                changePassError = err ?: "Could not update password"
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accent)
+                ) { Text("Update") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showChangePassDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showSessionsDialog) {
+        AlertDialog(
+            onDismissRequest = { showSessionsDialog = false },
+            title = { Text("Active Sessions", fontWeight = FontWeight.Bold) },
+            text = {
+                if (sessionsLoading) {
+                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator()
+                    }
+                } else if (sessionsList.isEmpty()) {
+                    Text("No active sessions found.")
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(sessionsList.size) { i ->
+                            val s = sessionsList[i]
+                            Column {
+                                Text(
+                                    (if (s.current) "Current device · " else "") + s.userAgent.take(60),
+                                    fontWeight = if (s.current) FontWeight.Bold else FontWeight.Normal,
+                                    fontSize = 13.sp
+                                )
+                                Text("Started: ${s.createdAt.take(19).replace('T', ' ')}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        if (onRevokeOtherSessions()) {
+                            sessionsList = onLoadSessions()
+                            snackbarHostState.showSnackbar("Signed out other devices")
+                        }
+                    }
+                }) { Text("Sign Out Other Devices", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSessionsDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showDeleteAccountDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAccountDialog = false; deleteAccountError = null },
+            title = { Text("Delete Account", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Enter your password to permanently delete your account, messages, and media.", fontSize = 13.sp)
+                    OutlinedTextField(
+                        value = deletePassText,
+                        onValueChange = { deletePassText = it; deleteAccountError = null },
+                        label = { Text("Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation()
+                    )
+                    deleteAccountError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val (ok, err) = onDeleteAccount(deletePassText)
+                            if (!ok) {
+                                deleteAccountError = err ?: "Account deletion failed"
+                            } else {
+                                showDeleteAccountDialog = false
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Delete Forever") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAccountDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    infoDialogTitle?.let { title ->
+        AlertDialog(
+            onDismissRequest = { infoDialogTitle = null },
+            title = { Text(title, fontWeight = FontWeight.Bold) },
+            text = { Text(infoDialogBody, fontSize = 13.sp) },
+            confirmButton = { TextButton(onClick = { infoDialogTitle = null }) { Text("OK") } }
         )
     }
 
@@ -151,12 +404,12 @@ fun SettingsScreen(
                             Icon(Icons.Default.CameraAlt, contentDescription = "Change DP", tint = Color.White, modifier = Modifier.size(14.dp))
                         }
                     }
-                    Column(Modifier.weight(1f)) {
+                    Column(Modifier.weight(1f).clickable { showEditNameDialog = true }) {
                         Text(myUser?.displayName ?: "MyChat User", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         Text(myUser?.phone ?: "", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "Tap photo to change DP",
+                            text = "Tap name to edit · Tap photo to change DP",
                             fontSize = 11.sp,
                             color = accent,
                             fontWeight = FontWeight.SemiBold
@@ -236,6 +489,42 @@ fun SettingsScreen(
                 }
             }
 
+            // ── 🔐 APP LOCK ──────────────────────────────────────────────────
+            item { SectionHeader("🔐 APP LOCK") }
+
+            item {
+                SettingCard {
+                    SettingSwitchItem(
+                        icon = Icons.Default.Fingerprint,
+                        title = "App Lock",
+                        subtitle = "Use biometric or custom 4-digit PIN to unlock app",
+                        checked = appLockEnabled,
+                        onCheckedChange = { enabled ->
+                            if (enabled && !hasAppLockPin) {
+                                newPinText = ""
+                                pinSetupError = null
+                                showPinSetupDialog = true
+                            } else {
+                                onSetAppLock(enabled, null)
+                            }
+                        }
+                    )
+                    if (appLockEnabled || hasAppLockPin) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        SettingClickItem(
+                            icon = Icons.Default.Pin,
+                            title = "Change App Lock PIN",
+                            subtitle = "Update your 4-digit security PIN",
+                            onClick = {
+                                newPinText = ""
+                                pinSetupError = null
+                                showPinSetupDialog = true
+                            }
+                        )
+                    }
+                }
+            }
+
             // ── SECURITY & PRIVACY ───────────────────────────────────────────
             item { SectionHeader("SECURITY & PRIVACY") }
 
@@ -271,7 +560,8 @@ fun SettingsScreen(
                         currentValue = settings.lastSeenVisibility.replaceFirstChar { it.uppercase() },
                         onClick = {
                             val next = when (settings.lastSeenVisibility) {
-                                "everyone" -> "nobody"
+                                "everyone" -> "contacts"
+                                "contacts" -> "nobody"
                                 else -> "everyone"
                             }
                             onUpdateSetting("last_seen_visibility", next)
@@ -284,7 +574,8 @@ fun SettingsScreen(
                         currentValue = settings.onlineVisibility.replaceFirstChar { it.uppercase() },
                         onClick = {
                             val next = when (settings.onlineVisibility) {
-                                "everyone" -> "nobody"
+                                "everyone" -> "contacts"
+                                "contacts" -> "nobody"
                                 else -> "everyone"
                             }
                             onUpdateSetting("online_visibility", next)
@@ -297,7 +588,8 @@ fun SettingsScreen(
                         currentValue = settings.dpVisibility.replaceFirstChar { it.uppercase() },
                         onClick = {
                             val next = when (settings.dpVisibility) {
-                                "everyone" -> "nobody"
+                                "everyone" -> "contacts"
+                                "contacts" -> "nobody"
                                 else -> "everyone"
                             }
                             onUpdateSetting("dp_visibility", next)
@@ -409,6 +701,23 @@ fun SettingsScreen(
                         checked = settings.notificationVibrate,
                         onCheckedChange = { onUpdateSetting("notification_vibrate", it) }
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingClickItem(
+                        icon = Icons.Default.MusicNote,
+                        title = "Notification Sound",
+                        subtitle = "Open Android notification channel settings",
+                        onClick = {
+                            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                    putExtra(Settings.EXTRA_CHANNEL_ID, "mychat_channel")
+                                }
+                            } else {
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                            }
+                            runCatching { context.startActivity(intent) }
+                        }
+                    )
                 }
             }
 
@@ -432,6 +741,28 @@ fun SettingsScreen(
                         checked = settings.glassUi,
                         onCheckedChange = { onUpdateSetting("glass_ui", it) }
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingOptionItem(
+                        icon = Icons.Default.TextFields,
+                        title = "Font Size",
+                        currentValue = settings.messageDensity.replaceFirstChar { it.uppercase() },
+                        onClick = {
+                            val next = when (settings.messageDensity) {
+                                "comfortable" -> "compact"
+                                "compact" -> "cozy"
+                                else -> "comfortable"
+                            }
+                            onUpdateSetting("message_density", next)
+                        }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingSwitchItem(
+                        icon = Icons.Default.KeyboardHide,
+                        title = "Incognito Keyboard",
+                        subtitle = "Disable autocorrect & personalized keyboard suggestions",
+                        checked = incognitoKeyboard,
+                        onCheckedChange = onToggleIncognitoKeyboard
+                    )
                 }
             }
 
@@ -451,8 +782,12 @@ fun SettingsScreen(
                         title = "Clear Cache",
                         subtitle = "Free up storage used by cached media",
                         onClick = {
+                            runCatching {
+                                context.imageLoader.memoryCache?.clear()
+                                context.imageLoader.diskCache?.clear()
+                            }
                             scope.launch {
-                                snackbarHostState.showSnackbar("Cache cleared!")
+                                snackbarHostState.showSnackbar("Image & media cache cleared!")
                             }
                         }
                     )
@@ -475,31 +810,28 @@ fun SettingsScreen(
                         title = "Help & Support",
                         subtitle = "Get help with MyChat",
                         onClick = {
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Help coming soon")
-                            }
+                            infoDialogTitle = "Help & Support"
+                            infoDialogBody = "Contact support@mychat.app or check your self-hosted backend /healthz status from Settings."
                         }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     SettingClickItem(
                         icon = Icons.Default.PrivacyTip,
                         title = "Privacy Policy",
-                        subtitle = "Read our privacy policy",
+                        subtitle = "How your messages, presence & DP are handled",
                         onClick = {
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Privacy Policy coming soon")
-                            }
+                            infoDialogTitle = "Privacy Policy"
+                            infoDialogBody = "MyChat enforces your Read Receipts, Last Seen, Online Visibility, Profile Photo, and Status privacy settings on the server. App Lock PINs are stored locally as salted SHA-256 hashes."
                         }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     SettingClickItem(
                         icon = Icons.Default.Article,
                         title = "Terms of Service",
-                        subtitle = "Read our terms of service",
+                        subtitle = "Usage guidelines for MyChat",
                         onClick = {
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Terms coming soon")
-                            }
+                            infoDialogTitle = "Terms of Service"
+                            infoDialogBody = "Messages and media are transmitted via your configured MyChat server. Deleting your account permanently removes your profile, sessions, and owned media."
                         }
                     )
                 }
@@ -507,6 +839,64 @@ fun SettingsScreen(
 
             // ── ACCOUNT ──────────────────────────────────────────────────────
             item { SectionHeader("ACCOUNT") }
+
+            item {
+                SettingCard {
+                    SettingClickItem(
+                        icon = Icons.Default.Edit,
+                        title = "Edit Profile Name",
+                        subtitle = "Change your display name",
+                        onClick = { showEditNameDialog = true }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingClickItem(
+                        icon = Icons.Default.Lock,
+                        title = "Change Password",
+                        subtitle = "Update your account password",
+                        onClick = {
+                            curPassText = ""
+                            newPassText = ""
+                            changePassError = null
+                            showChangePassDialog = true
+                        }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingClickItem(
+                        icon = Icons.Default.Security,
+                        title = "App & Recovery Security",
+                        subtitle = "Biometric App Lock & trusted-device recovery",
+                        onClick = {
+                            infoDialogTitle = "Account Security"
+                            infoDialogBody = "Enable App Lock above for biometric/PIN protection, and keep your trusted device active for password recovery."
+                        }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingClickItem(
+                        icon = Icons.Default.Devices,
+                        title = "Active Sessions",
+                        subtitle = "View and manage logged-in devices",
+                        onClick = {
+                            showSessionsDialog = true
+                            sessionsLoading = true
+                            scope.launch {
+                                sessionsList = onLoadSessions()
+                                sessionsLoading = false
+                            }
+                        }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingClickItem(
+                        icon = Icons.Default.DeleteForever,
+                        title = "Delete Account",
+                        subtitle = "Permanently delete your account and data",
+                        onClick = {
+                            deletePassText = ""
+                            deleteAccountError = null
+                            showDeleteAccountDialog = true
+                        }
+                    )
+                }
+            }
 
             item {
                 Button(

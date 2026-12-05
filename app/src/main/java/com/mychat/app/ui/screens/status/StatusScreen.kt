@@ -23,6 +23,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.layout.ContentScale
 import coil.compose.AsyncImage
 import com.mychat.app.model.StatusItem
 import com.mychat.app.model.User
@@ -38,7 +41,9 @@ fun StatusScreen(
     onBack: () -> Unit,
     onPostStatus: (String) -> Unit,
     onRefresh: () -> Unit,
-    onLikeStatus: (statusId: Long) -> Unit = {}
+    onLikeStatus: (statusId: Long, liked: Boolean) -> Unit = { _, _ -> },
+    onViewStatus: (statusId: Long) -> Unit = {},
+    onDeleteStatus: (statusId: Long) -> Unit = {}
 ) {
     val accent = Color(0xFF0B8C72)
     val accent2 = Color(0xFF14B896)
@@ -67,11 +72,18 @@ fun StatusScreen(
 
     // Status view dialog
     viewingStatus?.let { status ->
+        LaunchedEffect(status.id) {
+            onViewStatus(status.id)
+        }
         StatusViewDialog(
             status = status,
+            isMine = status.userId == myId,
             onDismiss = { viewingStatus = null },
-            onLike = {
-                onLikeStatus(status.id)
+            onLike = { nextLiked ->
+                onLikeStatus(status.id, nextLiked)
+            },
+            onDelete = {
+                onDeleteStatus(status.id)
                 viewingStatus = null
             }
         )
@@ -290,86 +302,213 @@ fun StatusRow(status: StatusItem, hasUnviewed: Boolean, onClick: () -> Unit = {}
 @Composable
 fun StatusViewDialog(
     status: StatusItem,
+    isMine: Boolean = false,
     onDismiss: () -> Unit,
-    onLike: () -> Unit
+    onLike: (Boolean) -> Unit,
+    onDelete: () -> Unit = {}
 ) {
-    AlertDialog(
+    val accent = Color(0xFF0B8C72)
+    val accent2 = Color(0xFF14B896)
+    var isLiked by remember { mutableStateOf(status.liked) }
+    var likesCount by remember { mutableStateOf(status.likeCount) }
+
+    Dialog(
         onDismissRequest = onDismiss,
-        title = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                UserAvatar(name = status.name ?: "U", dp = status.dp, size = 36.dp)
-                Column {
-                    Text(
-                        status.name ?: "User",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp
-                    )
-                    Text(
-                        statusRelative(status.createdAt),
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF0B151A))
+        ) {
+            // Background Image if media exists
+            val media = status.media
+            if (media != null && media.mime.startsWith("image/") && media.url.isNotBlank()) {
+                AsyncImage(
+                    model = media.url,
+                    contentDescription = "Status image",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+                // Top Gradient Overlay
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .align(Alignment.TopCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Black.copy(alpha = 0.75f), Color.Transparent)
+                            )
+                        )
+                )
+                // Bottom Gradient Overlay
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(240.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f))
+                            )
+                        )
+                )
+            } else {
+                // Colored story card background
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Color(0xFF0A2B24), Color(0xFF051B17), Color(0xFF0F1E24))
+                            )
+                        )
+                )
             }
-        },
-        text = {
+
+            // Top Status Bar
             Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(top = 16.dp, start = 16.dp, end = 16.dp)
             ) {
-                // Media image if present
-                val media = status.media
-                if (media != null && media.mime.startsWith("image/") && media.url.isNotBlank()) {
-                    AsyncImage(
-                        model = media.url,
-                        contentDescription = "Status image",
+                // Story Progress Bar Indicator
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White.copy(alpha = 0.4f))
+                ) {
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 80.dp, max = 240.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .fillMaxHeight()
+                            .background(accent2)
                     )
                 }
 
-                // Body text
-                if (status.body.isNotBlank()) {
-                    Text(status.body, fontSize = 14.sp)
-                }
+                Spacer(modifier = Modifier.height(12.dp))
 
-                // View & like counts
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    UserAvatar(name = status.name ?: "U", dp = status.dp, size = 42.dp)
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            status.name ?: "User",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = Color.White
+                        )
+                        Text(
+                            statusRelative(status.createdAt),
+                            fontSize = 12.sp,
+                            color = Color.White.copy(alpha = 0.7f)
+                        )
+                    }
+
+                    if (isMine) {
+                        IconButton(onClick = onDelete) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete status", tint = Color.White)
+                        }
+                    }
+
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+                    }
+                }
+            }
+
+            // Story Text in Center / Bottom
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.Center)
+                    .padding(horizontal = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (status.body.isNotBlank()) {
                     Text(
-                        "👁 ${status.viewCount} views",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        "❤️ ${status.likeCount} likes",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = status.body,
+                        fontSize = if (media != null) 16.sp else 24.sp,
+                        fontWeight = if (media != null) FontWeight.Medium else FontWeight.SemiBold,
+                        color = Color.White,
+                        lineHeight = if (media != null) 22.sp else 32.sp
                     )
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = onLike,
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE53E3E)),
-                shape = RoundedCornerShape(12.dp)
+
+            // Bottom Actions (Views, Likes, Reply)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 20.dp, vertical = 24.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Like ❤️")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = Color.Black.copy(alpha = 0.4f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("👁", fontSize = 13.sp)
+                            Text(
+                                "${status.viewCount} views",
+                                fontSize = 12.sp,
+                                color = Color.White.copy(alpha = 0.9f)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = Color.Black.copy(alpha = 0.4f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("❤️", fontSize = 13.sp)
+                            Text(
+                                "$likesCount",
+                                fontSize = 12.sp,
+                                color = Color.White.copy(alpha = 0.9f)
+                            )
+                        }
+                    }
+                }
+
+                IconButton(
+                    onClick = {
+                        isLiked = !isLiked
+                        likesCount = (likesCount + if (isLiked) 1 else -1).coerceAtLeast(0)
+                        onLike(isLiked)
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(if (isLiked) Color(0xFFE53E3E).copy(alpha = 0.25f) else Color.White.copy(alpha = 0.15f))
+                ) {
+                    Text(if (isLiked) "❤️" else "🤍", fontSize = 22.sp)
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        },
-        shape = RoundedCornerShape(22.dp)
-    )
+        }
+    }
 }
 
 @Composable

@@ -23,9 +23,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import kotlinx.coroutines.launch
 import com.mychat.app.model.ChatListItem
+import com.mychat.app.model.CommunityItem
 import com.mychat.app.model.User
 import com.mychat.app.model.UserSettings
+import com.mychat.app.ui.components.TickMarks
 import com.mychat.app.ui.components.UserAvatar
 import java.text.SimpleDateFormat
 import java.util.*
@@ -44,7 +49,19 @@ fun ChatListScreen(
     onSelectUser: (User) -> Unit,
     onOpenStatus: () -> Unit,
     onOpenSettings: () -> Unit,
-    onLogout: () -> Unit
+    onLogout: () -> Unit,
+    onClearChat: (userId: String) -> Unit = {},
+    pinnedChatIds: Set<String> = emptySet(),
+    archivedChatIds: Set<String> = emptySet(),
+    onTogglePinChat: (String) -> Unit = {},
+    onToggleArchiveChat: (String) -> Unit = {},
+    onMuteChat: (userId: String, durationHours: Int) -> Unit = { _, _ -> },
+    myCommunities: List<CommunityItem> = emptyList(),
+    discoverCommunities: List<CommunityItem> = emptyList(),
+    onRefreshCommunities: () -> Unit = {},
+    onCreateCommunity: (String, String) -> Unit = { _, _ -> },
+    onJoinCommunity: (Long) -> Unit = {},
+    onLeaveCommunity: (Long) -> Unit = {}
 ) {
     val accent = Color(0xFF0B8C72)
     val accent2 = Color(0xFF14B896)
@@ -52,18 +69,140 @@ fun ChatListScreen(
     var searchQuery by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
     var activeTab by remember { mutableStateOf(0) } // 0=Chats, 1=Status, 2=Communities
+    var selectedChatForOptions by remember { mutableStateOf<ChatListItem?>(null) }
+    var showArchived by remember { mutableStateOf(false) }
+    var showCreateCommunity by remember { mutableStateOf(false) }
+    var communityName by remember { mutableStateOf("") }
+    var communityDesc by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
 
     val snackbarHostState = remember { SnackbarHostState() }
-    var showCommunitiesSnackbar by remember { mutableStateOf(false) }
 
-    if (showCommunitiesSnackbar) {
-        LaunchedEffect(Unit) {
-            snackbarHostState.showSnackbar("Communities coming soon! 🏘️")
-            showCommunitiesSnackbar = false
-        }
+    if (showCreateCommunity) {
+        AlertDialog(
+            onDismissRequest = { showCreateCommunity = false },
+            title = { Text("Create Community", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = communityName,
+                        onValueChange = { communityName = it },
+                        label = { Text("Community Name") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = communityDesc,
+                        onValueChange = { communityDesc = it },
+                        label = { Text("Description (optional)") },
+                        maxLines = 3
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (communityName.trim().length >= 2) {
+                            onCreateCommunity(communityName.trim(), communityDesc.trim())
+                            communityName = ""
+                            communityDesc = ""
+                            showCreateCommunity = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accent)
+                ) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateCommunity = false }) { Text("Cancel") }
+            }
+        )
     }
 
     val tabLabels = listOf("💬 Chats", "🟢 Status", "🏘️ Communities")
+
+    // Long-press Context Bottom Sheet
+    selectedChatForOptions?.let { chat ->
+        val isPinned = pinnedChatIds.contains(chat.id)
+        val isArchived = archivedChatIds.contains(chat.id)
+        ModalBottomSheet(
+            onDismissRequest = { selectedChatForOptions = null }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 24.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    UserAvatar(name = chat.displayName, dp = chat.dp, size = 48.dp)
+                    Column(Modifier.weight(1f)) {
+                        Text(chat.displayName, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        if (chat.phone.isNotBlank()) {
+                            Text(chat.phone, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                HorizontalDivider()
+
+                ListItem(
+                    headlineContent = { Text("Open Chat") },
+                    leadingContent = { Icon(Icons.Default.Chat, null, tint = accent) },
+                    modifier = Modifier.clickable {
+                        selectedChatForOptions = null
+                        onSelectChat(chat)
+                    }
+                )
+                ListItem(
+                    headlineContent = { Text(if (chat.muted) "Unmute Notifications" else "Mute Notifications (8h)") },
+                    leadingContent = {
+                        Icon(
+                            if (chat.muted) Icons.Default.Notifications else Icons.Default.NotificationsOff,
+                            null
+                        )
+                    },
+                    modifier = Modifier.clickable {
+                        val nextHours = if (chat.muted) 0 else 8
+                        selectedChatForOptions = null
+                        onMuteChat(chat.id, nextHours)
+                        scope.launch { snackbarHostState.showSnackbar(if (nextHours == 0) "Notifications unmuted" else "Notifications muted for 8h") }
+                    }
+                )
+                ListItem(
+                    headlineContent = { Text(if (isPinned) "Unpin Chat" else "Pin to Top") },
+                    leadingContent = { Icon(Icons.Default.PushPin, null) },
+                    modifier = Modifier.clickable {
+                        selectedChatForOptions = null
+                        onTogglePinChat(chat.id)
+                        scope.launch { snackbarHostState.showSnackbar(if (isPinned) "Chat unpinned" else "Chat pinned to top 📌") }
+                    }
+                )
+                ListItem(
+                    headlineContent = { Text(if (isArchived) "Unarchive Chat" else "Archive Chat") },
+                    leadingContent = { Icon(Icons.Default.Archive, null) },
+                    modifier = Modifier.clickable {
+                        selectedChatForOptions = null
+                        onToggleArchiveChat(chat.id)
+                        scope.launch { snackbarHostState.showSnackbar(if (isArchived) "Chat unarchived" else "Chat archived 🗄️") }
+                    }
+                )
+                HorizontalDivider()
+                ListItem(
+                    headlineContent = { Text("Clear Chat Messages", color = MaterialTheme.colorScheme.error) },
+                    leadingContent = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                    modifier = Modifier.clickable {
+                        val cid = chat.id
+                        selectedChatForOptions = null
+                        onClearChat(cid)
+                        scope.launch { snackbarHostState.showSnackbar("Chat cleared 🗑️") }
+                    }
+                )
+            }
+        }
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -175,7 +314,7 @@ fun ChatListScreen(
                                 activeTab = i
                                 when (i) {
                                     1 -> onOpenStatus()
-                                    2 -> showCommunitiesSnackbar = true
+                                    2 -> onRefreshCommunities()
                                 }
                             },
                             text = {
@@ -215,6 +354,75 @@ fun ChatListScreen(
                         }
                     }
                 }
+            } else if (activeTab == 2) {
+                LazyColumn(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    item {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Communities", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                            Button(
+                                onClick = { showCreateCommunity = true },
+                                colors = ButtonDefaults.buttonColors(containerColor = accent),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.Add, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("New")
+                            }
+                        }
+                    }
+                    if (myCommunities.isNotEmpty()) {
+                        item {
+                            Text("YOUR COMMUNITIES", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        items(myCommunities, key = { "my_${it.id}" }) { c ->
+                            Surface(shape = RoundedCornerShape(14.dp), tonalElevation = 1.dp, modifier = Modifier.fillMaxWidth()) {
+                                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(c.name, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        if (c.description.isNotBlank()) {
+                                            Text(c.description, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                                        }
+                                        Text("${c.memberCount} members", fontSize = 11.sp, color = accent)
+                                    }
+                                    if (c.role != "owner") {
+                                        TextButton(onClick = { onLeaveCommunity(c.id) }) { Text("Leave") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Text("DISCOVER", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (discoverCommunities.isEmpty()) {
+                        item {
+                            Text("No public communities yet. Create the first one!", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else {
+                        items(discoverCommunities, key = { "disc_${it.id}" }) { c ->
+                            Surface(shape = RoundedCornerShape(14.dp), tonalElevation = 1.dp, modifier = Modifier.fillMaxWidth()) {
+                                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(c.name, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        if (c.description.isNotBlank()) {
+                                            Text(c.description, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                                        }
+                                        Text("${c.memberCount} members", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    if (!c.joined) {
+                                        Button(
+                                            onClick = { onJoinCommunity(c.id) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = accent),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) { Text("Join") }
+                                    } else {
+                                        Text("Joined", fontSize = 12.sp, color = accent, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             } else if (chatList.isEmpty()) {
                 // Empty state
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -234,9 +442,54 @@ fun ChatListScreen(
                     }
                 }
             } else {
+                val activeChats = remember(chatList, pinnedChatIds, archivedChatIds) {
+                    chatList
+                        .filter { !archivedChatIds.contains(it.id) }
+                        .sortedByDescending { pinnedChatIds.contains(it.id) }
+                }
+                val archivedChats = remember(chatList, archivedChatIds) {
+                    chatList.filter { archivedChatIds.contains(it.id) }
+                }
                 LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 6.dp)) {
-                    items(chatList, key = { it.conversationId }) { chat ->
-                        ChatRow(chat = chat, myId = myUser?.id ?: "", onClick = { onSelectChat(chat) })
+                    if (archivedChats.isNotEmpty()) {
+                        item(key = "archived_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { showArchived = !showArchived }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(Icons.Default.Archive, null, tint = accent, modifier = Modifier.size(20.dp))
+                                Text("Archived (${archivedChats.size})", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                Icon(if (showArchived) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
+                            }
+                        }
+                        if (showArchived) {
+                            items(archivedChats, key = { "arch_${it.conversationId}" }) { chat ->
+                                ChatRow(
+                                    chat = chat,
+                                    myId = myUser?.id ?: "",
+                                    readReceiptsEnabled = settings.readReceipts,
+                                    isPinned = pinnedChatIds.contains(chat.id),
+                                    onClick = { onSelectChat(chat) },
+                                    onLongClick = { selectedChatForOptions = chat }
+                                )
+                            }
+                            item(key = "arch_divider") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                        }
+                    }
+                    items(activeChats, key = { it.conversationId }) { chat ->
+                        ChatRow(
+                            chat = chat,
+                            myId = myUser?.id ?: "",
+                            readReceiptsEnabled = settings.readReceipts,
+                            isPinned = pinnedChatIds.contains(chat.id),
+                            onClick = { onSelectChat(chat) },
+                            onLongClick = { selectedChatForOptions = chat }
+                        )
                     }
                 }
             }
@@ -246,14 +499,21 @@ fun ChatListScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun ChatRow(chat: ChatListItem, myId: String, onClick: () -> Unit) {
+fun ChatRow(
+    chat: ChatListItem,
+    myId: String,
+    readReceiptsEnabled: Boolean = true,
+    isPinned: Boolean = false,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {}
+) {
     val accent = Color(0xFF0B8C72)
     val accent2 = Color(0xFF14B896)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .clip(RoundedCornerShape(16.dp))
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -272,7 +532,7 @@ fun ChatRow(chat: ChatListItem, myId: String, onClick: () -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    chat.displayName,
+                    if (isPinned) "📌 ${chat.displayName}" else chat.displayName,
                     fontWeight = FontWeight(750),
                     fontSize = 14.5.sp,
                     maxLines = 1,
@@ -295,7 +555,11 @@ fun ChatRow(chat: ChatListItem, myId: String, onClick: () -> Unit) {
             ) {
                 // Tick for my messages
                 if (chat.lastMessageSenderId == myId && !chat.lastMessage.isNullOrBlank()) {
-                    Text("✓✓", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = accent, letterSpacing = (-1).sp)
+                    TickMarks(
+                        deliveredAt = chat.lastDeliveredAt,
+                        readAt = chat.lastReadAt,
+                        readReceiptsEnabled = readReceiptsEnabled
+                    )
                 }
                 Text(
                     when {

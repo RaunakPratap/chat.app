@@ -79,18 +79,29 @@ fun UserAvatar(
 
 /** Tick marks for message delivery status */
 @Composable
-fun TickMarks(deliveredAt: String?, readAt: String?, modifier: Modifier = Modifier) {
-    val isRead = !readAt.isNullOrBlank()
-    val isDelivered = !deliveredAt.isNullOrBlank()
+fun TickMarks(
+    deliveredAt: String?,
+    readAt: String?,
+    modifier: Modifier = Modifier,
+    readReceiptsEnabled: Boolean = true,
+    sendStatus: String = "sent"
+) {
+    val isRead = readReceiptsEnabled && !readAt.isNullOrBlank()
+    val isDelivered = !deliveredAt.isNullOrBlank() || !readAt.isNullOrBlank()
     Text(
-        text = when {
-            isRead || isDelivered -> "✓✓"
-            else -> "✓"
+        text = when (sendStatus) {
+            "failed" -> "⚠"
+            "sending" -> "🕒"
+            else -> if (isRead || isDelivered) "✓✓" else "✓"
         },
-        color = when {
-            isRead -> Color(0xFF2678FF)
-            isDelivered -> Color(0xFF0B8C72)
-            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+        color = when (sendStatus) {
+            "failed" -> MaterialTheme.colorScheme.error
+            "sending" -> Color(0xFF8696A0).copy(alpha = 0.7f)
+            else -> when {
+                isRead -> Color(0xFF34B7F1) // Read: Blue checkmarks
+                isDelivered -> Color(0xFF8696A0) // Delivered: Grey double checkmarks
+                else -> Color(0xFF8696A0).copy(alpha = 0.7f) // Sent: Single grey checkmark
+            }
         },
         fontSize = 11.sp,
         fontWeight = FontWeight.Bold,

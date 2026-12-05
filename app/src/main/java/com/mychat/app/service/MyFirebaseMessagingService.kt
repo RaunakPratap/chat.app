@@ -43,22 +43,35 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
             ?: "New message received"
 
         val senderId = message.data["sender_id"] ?: ""
+        val messageId = message.data["message_id"] ?: ""
+        val backendUrl = message.data["backend_url"]
+        val shouldVibrate = message.data["vibrate"] != "0"
 
-        showNotification(title, body, senderId)
+        if (messageId.isNotBlank()) {
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    val tokenManager = TokenManager(applicationContext)
+                    val repository = ChatRepository(tokenManager)
+                    repository.ackDeliveryViaHttp(messageId, backendUrl)
+                } catch (_: Exception) {}
+            }
+        }
+
+        showNotification(title, body, senderId, shouldVibrate)
     }
 
-    private fun showNotification(title: String, body: String, senderId: String) {
-        val channelId = "mychat_channel"
+    private fun showNotification(title: String, body: String, senderId: String, vibrate: Boolean = true) {
+        val channelId = if (vibrate) "mychat_channel" else "mychat_channel_silent_vibrate"
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 channelId,
-                "MyChat Messages",
+                if (vibrate) "MyChat Messages" else "MyChat Messages (No Vibrate)",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "Incoming message notifications from MyChat"
-                enableVibration(true)
+                enableVibration(vibrate)
             }
             notificationManager.createNotificationChannel(channel)
         }

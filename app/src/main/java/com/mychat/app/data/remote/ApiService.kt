@@ -63,12 +63,36 @@ interface ApiService {
     suspend fun postStatus(
         @Body body: Map<String, @JvmSuppressWildcards Any>,
         @Header("Authorization") token: String
-    ): Response<GenericResponse>
+    ): Response<StatusListResponse>
+
+    @POST("api/status/like")
+    suspend fun likeStatus(
+        @Body body: Map<String, @JvmSuppressWildcards Any>,
+        @Header("Authorization") token: String
+    ): Response<StatusListResponse>
+
+    @POST("api/status/view")
+    suspend fun viewStatus(
+        @Body body: Map<String, @JvmSuppressWildcards Any>,
+        @Header("Authorization") token: String
+    ): Response<StatusListResponse>
+
+    @POST("api/status/delete")
+    suspend fun deleteStatus(
+        @Body body: Map<String, @JvmSuppressWildcards Any>,
+        @Header("Authorization") token: String
+    ): Response<StatusListResponse>
 
     // Profile
     @GET("api/profile")
     suspend fun getProfile(
         @Query("user_id") userId: String,
+        @Header("Authorization") token: String
+    ): Response<ProfileResponse>
+
+    @POST("api/profile")
+    suspend fun updateProfile(
+        @Body body: Map<String, @JvmSuppressWildcards Any>,
         @Header("Authorization") token: String
     ): Response<ProfileResponse>
 
@@ -112,6 +136,28 @@ interface ApiService {
 
     @POST("api/unblock")
     suspend fun unblockUser(
+        @Body body: Map<String, @JvmSuppressWildcards Any>,
+        @Header("Authorization") token: String
+    ): Response<GenericResponse>
+
+    @POST("api/change-password")
+    suspend fun changePassword(
+        @Body body: Map<String, @JvmSuppressWildcards Any>,
+        @Header("Authorization") token: String
+    ): Response<GenericResponse>
+
+    @GET("api/sessions")
+    suspend fun getSessions(
+        @Header("Authorization") token: String
+    ): Response<SessionsResponse>
+
+    @POST("api/sessions/revoke")
+    suspend fun revokeOtherSessions(
+        @Header("Authorization") token: String
+    ): Response<GenericResponse>
+
+    @POST("api/account/delete")
+    suspend fun deleteAccount(
         @Body body: Map<String, @JvmSuppressWildcards Any>,
         @Header("Authorization") token: String
     ): Response<GenericResponse>

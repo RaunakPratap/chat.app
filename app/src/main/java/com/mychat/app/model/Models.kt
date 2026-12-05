@@ -64,6 +64,8 @@ data class ChatListItem(
     @SerializedName("last_message") val lastMessage: String? = null,
     @SerializedName("last_message_at") val lastMessageAt: String? = null,
     @SerializedName("last_message_sender_id") val lastMessageSenderId: String? = null,
+    @SerializedName("last_delivered_at") val lastDeliveredAt: String? = null,
+    @SerializedName("last_read_at") val lastReadAt: String? = null,
     @SerializedName("unread_count") val unreadCount: Int = 0,
     val muted: Boolean = false,
     @SerializedName("muted_until") val mutedUntil: String? = null,
@@ -126,7 +128,10 @@ data class ChatMessage(
     val mediaUrl: String? = null,
     val reactions: List<Reaction> = emptyList(),
     val timestamp: Long = System.currentTimeMillis(),
-    val isMine: Boolean = false
+    val isMine: Boolean = false,
+    val sendStatus: String = "sent", // "sending", "sent", "failed"
+    val clientRequestId: String? = null,
+    val errorMessage: String? = null
 )
 
 data class MessagesResponse(
@@ -249,5 +254,28 @@ data class MeResponse(
 data class DpUploadResponse(
     val ok: Boolean = false,
     val dp: String? = null,
+    val error: String? = null
+)
+
+data class CommunityItem(
+    val id: Long = 0,
+    @SerializedName("owner_id") val ownerId: Long = 0,
+    val name: String = "",
+    val description: String = "",
+    @SerializedName("member_count") val memberCount: Int = 0,
+    val joined: Boolean = false,
+    val role: String? = null
+)
+
+data class SessionInfo(
+    @SerializedName("created_at") val createdAt: String = "",
+    @SerializedName("expires_at") val expiresAt: String = "",
+    @SerializedName("user_agent") val userAgent: String = "",
+    val current: Boolean = false
+)
+
+data class SessionsResponse(
+    val ok: Boolean = false,
+    val sessions: List<SessionInfo> = emptyList(),
     val error: String? = null
 )

@@ -70,6 +70,9 @@ dependencies {
     // Storage
     implementation("androidx.datastore:datastore-preferences:1.1.1")
 
+    // Biometric authentication for App Lock
+    implementation("androidx.biometric:biometric:1.1.0")
+
     // Firebase Messaging
     val firebaseBom = platform("com.google.firebase:firebase-bom:33.6.0")
     implementation(firebaseBom)

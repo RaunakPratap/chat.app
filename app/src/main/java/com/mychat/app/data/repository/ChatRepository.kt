@@ -27,8 +27,13 @@ import java.util.concurrent.TimeUnit
 
 class ChatRepository(private val tokenManager: TokenManager) {
 
-    private val GITHUB_BACKEND_URL_RAW =
-        "https://raw.githubusercontent.com/RaunakPratap/chat.app/main/backend-url.txt"
+    companion object {
+        const val GITHUB_OWNER = "RaunakPratap"
+        const val GITHUB_REPO = "chat.app"
+        const val GITHUB_BRANCH = "main"
+        const val GITHUB_BACKEND_URL_RAW =
+            "https://raw.githubusercontent.com/$GITHUB_OWNER/$GITHUB_REPO/$GITHUB_BRANCH/backend-url.txt"
+    }
 
     val webSocketManager = WebSocketManager()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -58,6 +63,29 @@ class ChatRepository(private val tokenManager: TokenManager) {
     private val _myUser = MutableStateFlow<User?>(null)
     val myUser: StateFlow<User?> = _myUser.asStateFlow()
 
+    private val _hasMoreState = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val hasMoreState: StateFlow<Map<String, Boolean>> = _hasMoreState.asStateFlow()
+
+    private val _userProfiles = MutableStateFlow<Map<String, User>>(emptyMap())
+    val userProfiles: StateFlow<Map<String, User>> = _userProfiles.asStateFlow()
+
+    private val _myCommunities = MutableStateFlow<List<CommunityItem>>(emptyList())
+    val myCommunities: StateFlow<List<CommunityItem>> = _myCommunities.asStateFlow()
+
+    private val _discoverCommunities = MutableStateFlow<List<CommunityItem>>(emptyList())
+    val discoverCommunities: StateFlow<List<CommunityItem>> = _discoverCommunities.asStateFlow()
+
+    @Volatile
+    private var activeChatUserId: String? = null
+
+    fun setActiveChat(userId: String?) {
+        activeChatUserId = userId
+    }
+
+    fun getCurrentBaseUrl(): String = currentBaseUrl
+
+    suspend fun getAuthToken(): String? = tokenManager.tokenFlow.firstOrNull()
+
     private val okHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
@@ -85,17 +113,88 @@ class ChatRepository(private val tokenManager: TokenManager) {
         }
 
         scope.launch {
-            webSocketManager.incomingMessages.collect { msg ->
+            webSocketManager.syncReadyEvents.collect {
+                fetchChats()
+                val activeId = activeChatUserId
+                if (!activeId.isNullOrBlank()) {
+                    val lastConfirmedId = _messagesState.value[activeId]
+                        ?.lastOrNull { !it.id.startsWith("pending_") && it.id.toLongOrNull() != null }
+                        ?.id?.toLongOrNull()
+                    if (lastConfirmedId != null) {
+                        webSocketManager.requestHistory(activeId, afterId = lastConfirmedId, limit = 100)
+                    } else {
+                        webSocketManager.requestHistory(activeId, limit = 40)
+                    }
+                    webSocketManager.subscribePresence(activeId)
+                    if (webSocketManager.isVisible()) {
+                        webSocketManager.markChatRead(activeId)
+                    }
+                }
+            }
+        }
+
+        scope.launch {
+            webSocketManager.historyEvents.collect { evt ->
+                val myId = tokenManager.userIdFlow.firstOrNull() ?: ""
+                val processed = evt.messages.map { m ->
+                    m.copy(
+                        isMine = m.senderId == myId,
+                        timestamp = parseIsoToMillis(m.createdAt) ?: m.timestamp,
+                        sendStatus = "sent"
+                    )
+                }
+                val current = _messagesState.value.toMutableMap()
+                val existing = current[evt.userId] ?: emptyList()
+                val pendingOnly = existing.filter { it.id.startsWith("pending_") }
+                val mergedConfirmed = when {
+                    evt.beforeId != null -> {
+                        val confirmed = existing.filter { !it.id.startsWith("pending_") }
+                        (processed + confirmed).distinctBy { it.id }
+                    }
+                    evt.afterId != null -> {
+                        val confirmed = existing.filter { !it.id.startsWith("pending_") }
+                        (confirmed + processed).distinctBy { it.id }
+                    }
+                    else -> processed
+                }
+                current[evt.userId] = (mergedConfirmed + pendingOnly).sortedBy { it.timestamp }
+                _messagesState.value = current
+
+                if (evt.afterId == null) {
+                    val hm = _hasMoreState.value.toMutableMap()
+                    hm[evt.userId] = evt.hasMore
+                    _hasMoreState.value = hm
+                }
+            }
+        }
+
+        scope.launch {
+            webSocketManager.incomingMessages.collect { evt ->
+                val msg = evt.message
                 val myId = tokenManager.userIdFlow.firstOrNull() ?: ""
                 val isMine = msg.senderId == myId || msg.isMine
                 val peerId = if (isMine) msg.receiverId else msg.senderId
                 if (peerId.isNotBlank()) {
-                    addMessageToState(peerId, msg.copy(isMine = isMine))
+                    addMessageToState(
+                        peerId,
+                        msg.copy(
+                            isMine = isMine,
+                            timestamp = parseIsoToMillis(msg.createdAt) ?: msg.timestamp,
+                            sendStatus = "sent",
+                            clientRequestId = evt.requestId
+                        )
+                    )
                 }
                 // Instant delivery receipt ACK back to server
                 if (!isMine && msg.id.isNotBlank() && !msg.id.startsWith("pending_")) {
                     webSocketManager.sendDeliveredAck(msg.id)
                 }
+            }
+        }
+        scope.launch {
+            webSocketManager.errorEvents.collect { evt ->
+                val reqId = evt.requestId ?: return@collect
+                markPendingMessageFailed(reqId, evt.error)
             }
         }
         scope.launch {
@@ -128,8 +227,79 @@ class ChatRepository(private val tokenManager: TokenManager) {
             }
         }
         scope.launch {
+            webSocketManager.reactionEvents.collect { evt ->
+                updateMessageReactionsInState(evt.messageId, evt.reactions)
+            }
+        }
+        scope.launch {
+            webSocketManager.pinEvents.collect { evt ->
+                updateMessagePinInState(evt.messageId, evt.pinnedAt)
+            }
+        }
+        scope.launch {
+            webSocketManager.profileEvents.collect { evt ->
+                if (evt.isSelf) {
+                    _myUser.value = evt.user
+                } else {
+                    val profiles = _userProfiles.value.toMutableMap()
+                    val u = if (evt.dpForbidden) evt.user.copy(dp = null) else evt.user
+                    profiles[u.id] = u
+                    _userProfiles.value = profiles
+                    _chatListState.value = _chatListState.value.map { item ->
+                        if (item.id == u.id) {
+                            item.copy(
+                                name = u.name ?: item.name,
+                                dp = if (evt.dpForbidden) null else (u.dp ?: item.dp)
+                            )
+                        } else item
+                    }
+                }
+            }
+        }
+        scope.launch {
+            webSocketManager.statusEvents.collect { evt ->
+                _statusList.value = evt.statuses
+            }
+        }
+        scope.launch {
+            webSocketManager.clearedEvents.collect { evt ->
+                val msgs = _messagesState.value.toMutableMap()
+                msgs.remove(evt.userId)
+                _messagesState.value = msgs
+                _chatListState.value = _chatListState.value.map { item ->
+                    if (item.id == evt.userId) item.copy(lastMessage = null, lastMessageAt = null, unreadCount = 0)
+                    else item
+                }
+            }
+        }
+        scope.launch {
+            webSocketManager.blockEvents.collect { evt ->
+                _chatListState.value = _chatListState.value.map { item ->
+                    if (item.id == evt.userId) item.copy(blocked = evt.blocked) else item
+                }
+            }
+        }
+        scope.launch {
+            webSocketManager.communityEvents.collect { evt ->
+                if (evt.isDiscover) _discoverCommunities.value = evt.communities
+                else _myCommunities.value = evt.communities
+            }
+        }
+        scope.launch {
             webSocketManager.chatListEvents.collect { evt ->
                 _chatListState.value = evt.chats
+                val profiles = _userProfiles.value.toMutableMap()
+                evt.chats.forEach { c ->
+                    profiles[c.id] = User(
+                        id = c.id,
+                        phone = c.phone,
+                        name = c.name,
+                        dp = c.dp,
+                        lastSeen = c.lastSeen,
+                        isOnline = c.online
+                    )
+                }
+                _userProfiles.value = profiles
             }
         }
         scope.launch {
@@ -181,7 +351,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
 
         // 1. Try GitHub REST API first (direct JSON, bypasses Fastly 5-minute CDN cache)
         try {
-            val apiUrl = "https://api.github.com/repos/RaunakPratap/chat.app/contents/backend-url.txt?ts=${System.currentTimeMillis()}"
+            val apiUrl = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/contents/backend-url.txt?ts=${System.currentTimeMillis()}"
             val retrofit = Retrofit.Builder()
                 .baseUrl("https://api.github.com/")
                 .addConverterFactory(GsonConverterFactory.create())
@@ -314,6 +484,18 @@ class ChatRepository(private val tokenManager: TokenManager) {
             if (res?.isSuccessful == true) {
                 val chats = res.body()?.chats ?: emptyList()
                 _chatListState.value = chats
+                val profiles = _userProfiles.value.toMutableMap()
+                chats.forEach { c ->
+                    profiles[c.id] = User(
+                        id = c.id,
+                        phone = c.phone,
+                        name = c.name,
+                        dp = c.dp,
+                        lastSeen = c.lastSeen,
+                        isOnline = c.online
+                    )
+                }
+                _userProfiles.value = profiles
                 chats
             } else emptyList()
         } catch (_: Exception) { emptyList() }
@@ -327,47 +509,107 @@ class ChatRepository(private val tokenManager: TokenManager) {
             try {
                 val res = apiService?.getMessages(userId, before, 40, "Bearer $t")
                 if (res?.isSuccessful == true) {
-                    val msgs = res.body()?.messages ?: emptyList()
+                    val body = res.body()
+                    val msgs = body?.messages ?: emptyList()
                     val processed = msgs.map { m ->
                         m.copy(
                             isMine = m.senderId == myId,
-                            timestamp = parseIsoToMillis(m.createdAt) ?: m.timestamp
+                            timestamp = parseIsoToMillis(m.createdAt) ?: m.timestamp,
+                            sendStatus = "sent"
                         )
                     }
-                    if (before == null) {
-                        // Replace full history
-                        val current = _messagesState.value.toMutableMap()
-                        current[userId] = processed
-                        _messagesState.value = current
+                    val current = _messagesState.value.toMutableMap()
+                    val existing = current[userId] ?: emptyList()
+                    val pendingOnly = existing.filter { it.id.startsWith("pending_") }
+                    val mergedConfirmed = if (before == null) {
+                        processed
                     } else {
-                        // Prepend older messages
-                        val current = _messagesState.value.toMutableMap()
-                        val existing = current[userId] ?: emptyList()
-                        current[userId] = processed + existing
-                        _messagesState.value = current
+                        val confirmed = existing.filter { !it.id.startsWith("pending_") }
+                        (processed + confirmed).distinctBy { it.id }
                     }
+                    current[userId] = (mergedConfirmed + pendingOnly).sortedBy { it.timestamp }
+                    _messagesState.value = current
+
+                    val hm = _hasMoreState.value.toMutableMap()
+                    hm[userId] = body?.hasMore ?: (msgs.size >= 40)
+                    _hasMoreState.value = hm
                     processed
-                } else emptyList()
-            } catch (_: Exception) { emptyList() }
+                } else {
+                    webSocketManager.requestHistory(userId, beforeId = before, limit = 40)
+                    emptyList()
+                }
+            } catch (_: Exception) {
+                webSocketManager.requestHistory(userId, beforeId = before, limit = 40)
+                emptyList()
+            }
         }
 
     fun sendMessage(receiverId: String, text: String, myId: String, replyToId: Long? = null) {
         if (text.isBlank()) return
-        webSocketManager.sendMessage(receiverId, text, replyToId)
+        val reqId = "req_${java.util.UUID.randomUUID()}"
+        val wsSent = webSocketManager.sendMessage(receiverId, text, replyToId, requestId = reqId)
         val newMsg = ChatMessage(
-            id = "pending_${System.currentTimeMillis()}",
+            id = "pending_$reqId",
             senderId = myId,
             receiverId = receiverId,
             text = text,
             timestamp = System.currentTimeMillis(),
             isMine = true,
-            replyToId = replyToId
+            replyToId = replyToId,
+            sendStatus = if (wsSent) "sending" else "failed",
+            clientRequestId = reqId,
+            errorMessage = if (wsSent) null else "Offline — tap to retry"
         )
         addMessageToState(receiverId, newMsg)
+        if (wsSent) {
+            scheduleSendTimeout(reqId)
+        }
+    }
+
+    fun retryMessage(chatUserId: String, messageId: String) {
+        val current = _messagesState.value[chatUserId] ?: return
+        val msg = current.firstOrNull { it.id == messageId } ?: return
+        val reqId = msg.clientRequestId ?: "req_${java.util.UUID.randomUUID()}"
+        val wsSent = webSocketManager.sendMessage(
+            receiverId = chatUserId,
+            text = msg.text,
+            replyToId = msg.replyToId,
+            mediaId = msg.media?.id,
+            requestId = reqId
+        )
+        val updated = current.map {
+            if (it.id == messageId) {
+                it.copy(
+                    sendStatus = if (wsSent) "sending" else "failed",
+                    clientRequestId = reqId,
+                    errorMessage = if (wsSent) null else "Offline — tap to retry"
+                )
+            } else it
+        }
+        val map = _messagesState.value.toMutableMap()
+        map[chatUserId] = updated
+        _messagesState.value = map
+        if (wsSent) {
+            scheduleSendTimeout(reqId)
+        }
+    }
+
+    private fun scheduleSendTimeout(reqId: String) {
+        scope.launch {
+            delay(12000)
+            val stillSending = _messagesState.value.values.flatten().any {
+                it.clientRequestId == reqId && it.sendStatus == "sending"
+            }
+            if (stillSending) {
+                markPendingMessageFailed(reqId, "Timed out — tap to retry")
+            }
+        }
     }
 
     fun markChatAsRead(targetUserId: String) {
-        webSocketManager.markChatRead(targetUserId)
+        if (webSocketManager.isVisible()) {
+            webSocketManager.markChatRead(targetUserId)
+        }
         webSocketManager.subscribePresence(targetUserId)
     }
 
@@ -408,11 +650,29 @@ class ChatRepository(private val tokenManager: TokenManager) {
     }
 
     suspend fun reactToMessage(messageId: String, emoji: String): Boolean = withContext(Dispatchers.IO) {
+        if (webSocketManager.isConnected.value && webSocketManager.sendReaction(messageId, emoji)) {
+            return@withContext true
+        }
         val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext false
         try {
-            apiService?.sendReaction(mapOf("message_id" to (messageId.toLongOrNull() ?: messageId), "emoji" to emoji), "Bearer $t")
-            true
+            val res = apiService?.sendReaction(
+                mapOf("message_id" to (messageId.toLongOrNull() ?: messageId), "emoji" to emoji),
+                "Bearer $t"
+            )
+            res?.isSuccessful == true
         } catch (_: Exception) { false }
+    }
+
+    fun pinMessage(messageId: String, pinned: Boolean): Boolean {
+        return webSocketManager.sendPin(messageId, pinned)
+    }
+
+    fun muteChat(userId: String, durationHours: Int): Boolean {
+        return webSocketManager.sendMuteChat(userId, durationHours)
+    }
+
+    fun forwardMessage(messageId: String, receiverIds: List<String>): Boolean {
+        return webSocketManager.sendForward(messageId, receiverIds)
     }
 
     // ---- Clear Chat & Emergency Panic Wipe ----
@@ -510,6 +770,102 @@ class ChatRepository(private val tokenManager: TokenManager) {
         } catch (_: Exception) { false }
     }
 
+    suspend fun updateDisplayName(newName: String): Boolean = withContext(Dispatchers.IO) {
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) return@withContext false
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext false
+        try {
+            val res = apiService?.updateProfile(mapOf("name" to trimmed), "Bearer $t")
+            if (res?.isSuccessful == true && res.body()?.ok == true) {
+                res.body()?.user?.let { _myUser.value = it } ?: run {
+                    _myUser.value = _myUser.value?.copy(name = trimmed)
+                }
+                true
+            } else false
+        } catch (_: Exception) { false }
+    }
+
+    suspend fun sendMediaMessage(
+        receiverId: String,
+        fileBytes: ByteArray,
+        fileName: String,
+        mimeType: String,
+        myId: String,
+        caption: String = ""
+    ): Boolean = withContext(Dispatchers.IO) {
+        val reqId = "req_${java.util.UUID.randomUUID()}"
+        val placeholderText = caption.ifBlank { "📎 $fileName" }
+        val pendingMsg = ChatMessage(
+            id = "pending_$reqId",
+            senderId = myId,
+            receiverId = receiverId,
+            text = placeholderText,
+            timestamp = System.currentTimeMillis(),
+            isMine = true,
+            sendStatus = "sending",
+            clientRequestId = reqId
+        )
+        addMessageToState(receiverId, pendingMsg)
+
+        val t = tokenManager.tokenFlow.firstOrNull()
+        if (t.isNullOrBlank()) {
+            markPendingMessageFailed(reqId, "Not signed in")
+            return@withContext false
+        }
+        try {
+            val reqBody = fileBytes.toRequestBody(mimeType.toMediaTypeOrNull())
+            val part = okhttp3.MultipartBody.Part.createFormData("file", fileName, reqBody)
+            val toBody = receiverId.toRequestBody("text/plain".toMediaTypeOrNull())
+            val res = apiService?.uploadMedia(part, toBody, "Bearer $t")
+            if (res?.isSuccessful == true && res.body()?.ok == true) {
+                val mediaId = res.body()?.id
+                val wsSent = webSocketManager.sendMessage(receiverId, caption, mediaId = mediaId, requestId = reqId)
+                if (!wsSent) {
+                    markPendingMessageFailed(reqId, "Offline — media message not sent")
+                    false
+                } else {
+                    scheduleSendTimeout(reqId)
+                    true
+                }
+            } else {
+                markPendingMessageFailed(reqId, "Media upload failed")
+                false
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            markPendingMessageFailed(reqId, "Media upload failed")
+            false
+        }
+    }
+
+    suspend fun blockUser(targetUserId: String): Boolean = withContext(Dispatchers.IO) {
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext false
+        try {
+            val res = apiService?.blockUser(mapOf("user_id" to (targetUserId.toLongOrNull() ?: targetUserId)), "Bearer $t")
+            val ok = res?.isSuccessful == true
+            if (ok) {
+                _chatListState.value = _chatListState.value.map {
+                    if (it.id == targetUserId) it.copy(blocked = true) else it
+                }
+            }
+            ok
+        } catch (_: Exception) { false }
+    }
+
+    suspend fun unblockUser(targetUserId: String): Boolean = withContext(Dispatchers.IO) {
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext false
+        try {
+            val res = apiService?.unblockUser(mapOf("user_id" to (targetUserId.toLongOrNull() ?: targetUserId)), "Bearer $t")
+            val ok = res?.isSuccessful == true
+            if (ok) {
+                _chatListState.value = _chatListState.value.map {
+                    if (it.id == targetUserId) it.copy(blocked = false) else it
+                }
+            }
+            ok
+        } catch (_: Exception) { false }
+    }
+
     // ---- Status ----
     suspend fun fetchStatuses(): List<StatusItem> = withContext(Dispatchers.IO) {
         val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext emptyList()
@@ -527,8 +883,116 @@ class ChatRepository(private val tokenManager: TokenManager) {
         val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext false
         try {
             val res = apiService?.postStatus(mapOf("body" to body), "Bearer $t")
+            if (res?.isSuccessful == true) {
+                res.body()?.statuses?.let { _statusList.value = it }
+                true
+            } else false
+        } catch (_: Exception) { false }
+    }
+
+    suspend fun likeStatus(statusId: Long, liked: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext false
+        try {
+            val res = apiService?.likeStatus(mapOf("status_id" to statusId, "liked" to liked), "Bearer $t")
+            if (res?.isSuccessful == true) {
+                res.body()?.statuses?.let { _statusList.value = it }
+                true
+            } else false
+        } catch (_: Exception) { false }
+    }
+
+    suspend fun viewStatus(statusId: Long): Boolean = withContext(Dispatchers.IO) {
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext false
+        try {
+            val res = apiService?.viewStatus(mapOf("status_id" to statusId), "Bearer $t")
+            if (res?.isSuccessful == true) {
+                res.body()?.statuses?.let { _statusList.value = it }
+                true
+            } else false
+        } catch (_: Exception) { false }
+    }
+
+    suspend fun deleteStatus(statusId: Long): Boolean = withContext(Dispatchers.IO) {
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext false
+        try {
+            val res = apiService?.deleteStatus(mapOf("status_id" to statusId), "Bearer $t")
+            if (res?.isSuccessful == true) {
+                res.body()?.statuses?.let { _statusList.value = it }
+                true
+            } else false
+        } catch (_: Exception) { false }
+    }
+
+    // ---- Account & Security ----
+    suspend fun changePassword(currentPassword: String, newPassword: String): Pair<Boolean, String?> =
+        withContext(Dispatchers.IO) {
+            val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext Pair(false, "Not signed in")
+            try {
+                val res = apiService?.changePassword(
+                    mapOf("current_password" to currentPassword, "new_password" to newPassword),
+                    "Bearer $t"
+                )
+                if (res?.isSuccessful == true && res.body()?.ok == true) {
+                    Pair(true, null)
+                } else {
+                    Pair(false, parseErrorMessage(res?.errorBody()?.string()) ?: res?.body()?.error ?: "Failed to update password")
+                }
+            } catch (e: Exception) {
+                Pair(false, e.localizedMessage ?: "Connection error")
+            }
+        }
+
+    suspend fun fetchSessions(): List<SessionInfo> = withContext(Dispatchers.IO) {
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext emptyList()
+        try {
+            val res = apiService?.getSessions("Bearer $t")
+            if (res?.isSuccessful == true) res.body()?.sessions ?: emptyList() else emptyList()
+        } catch (_: Exception) { emptyList() }
+    }
+
+    suspend fun revokeOtherSessions(): Boolean = withContext(Dispatchers.IO) {
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext false
+        try {
+            val res = apiService?.revokeOtherSessions("Bearer $t")
             res?.isSuccessful == true
         } catch (_: Exception) { false }
+    }
+
+    suspend fun deleteAccount(password: String): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext Pair(false, "Not signed in")
+        try {
+            val res = apiService?.deleteAccount(mapOf("password" to password), "Bearer $t")
+            if (res?.isSuccessful == true && res.body()?.ok == true) {
+                tokenManager.clearSession()
+                webSocketManager.disconnect()
+                _chatListState.value = emptyList()
+                _messagesState.value = emptyMap()
+                _myUser.value = null
+                Pair(true, null)
+            } else {
+                Pair(false, parseErrorMessage(res?.errorBody()?.string()) ?: res?.body()?.error ?: "Failed to delete account")
+            }
+        } catch (e: Exception) {
+            Pair(false, e.localizedMessage ?: "Connection error")
+        }
+    }
+
+    suspend fun ackDeliveryViaHttp(messageId: String, backendUrlHint: String? = null) = withContext(Dispatchers.IO) {
+        val mid = messageId.toLongOrNull() ?: return@withContext
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext
+        val rawBase = backendUrlHint?.takeIf { it.isNotBlank() }
+            ?: tokenManager.serverUrlFlow.firstOrNull()?.takeIf { it.isNotBlank() }
+            ?: currentBaseUrl
+        val cleanBase = rawBase.trimEnd('/')
+        try {
+            val jsonBody = "{\"message_id\":$mid}".toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+            val req = okhttp3.Request.Builder()
+                .url("$cleanBase/__realtime/receipt")
+                .header("Authorization", "Bearer $t")
+                .post(jsonBody)
+                .build()
+            okHttpClient.newCall(req).execute().use { /* fire-and-forget ACK */ }
+        } catch (_: Exception) {}
     }
 
     // ---- Search ----
@@ -579,11 +1043,15 @@ class ChatRepository(private val tokenManager: TokenManager) {
 
         // If this is a confirmed server message (not pending) from me, replace matching pending message
         val pendingIndex = if (!message.id.startsWith("pending_") && message.isMine) {
-            list.indexOfFirst { it.id.startsWith("pending_") && it.text == message.text }
+            val byReq = if (!message.clientRequestId.isNullOrBlank()) {
+                list.indexOfFirst { it.id.startsWith("pending_") && it.clientRequestId == message.clientRequestId }
+            } else -1
+            if (byReq >= 0) byReq
+            else list.indexOfFirst { it.id.startsWith("pending_") && it.text == message.text }
         } else -1
 
         if (pendingIndex >= 0) {
-            list[pendingIndex] = message
+            list[pendingIndex] = message.copy(sendStatus = "sent", errorMessage = null)
         } else {
             val existingIndex = list.indexOfFirst { it.id == message.id }
             if (existingIndex >= 0) {
@@ -594,6 +1062,60 @@ class ChatRepository(private val tokenManager: TokenManager) {
         }
         current[chatUserId] = list.sortedBy { it.timestamp }
         _messagesState.value = current
+    }
+
+    private fun markPendingMessageFailed(reqId: String, errorMsg: String) {
+        val current = _messagesState.value.toMutableMap()
+        var changed = false
+        for ((chatId, list) in current) {
+            val updated = list.map { msg ->
+                if (msg.id.startsWith("pending_") && msg.clientRequestId == reqId) {
+                    changed = true
+                    msg.copy(sendStatus = "failed", errorMessage = errorMsg)
+                } else msg
+            }
+            if (changed) {
+                current[chatId] = updated
+                break
+            }
+        }
+        if (changed) _messagesState.value = current
+    }
+
+    private fun updateMessageReactionsInState(messageId: String, reactions: List<Reaction>) {
+        val current = _messagesState.value.toMutableMap()
+        var changed = false
+        for ((chatId, list) in current) {
+            val updated = list.map { msg ->
+                if (msg.id == messageId) {
+                    changed = true
+                    msg.copy(reactions = reactions)
+                } else msg
+            }
+            if (changed) {
+                current[chatId] = updated
+                break
+            }
+        }
+        if (changed) _messagesState.value = current
+    }
+
+    private fun updateMessagePinInState(messageId: String, pinnedAt: String?) {
+        val current = _messagesState.value.toMutableMap()
+        var changed = false
+        for ((chatId, list) in current) {
+            val updated = list.map { msg ->
+                if (msg.id == messageId) {
+                    changed = true
+                    msg.copy(pinnedAt = pinnedAt)
+                } else msg
+            }
+            if (changed) {
+                current[chatId] = updated
+                break
+            }
+        }
+        if (changed) _messagesState.value = current
     }
 
     private fun updateReceiptInState(messageId: String, deliveredAt: String?, readAt: String?) {
@@ -683,8 +1205,11 @@ class ChatRepository(private val tokenManager: TokenManager) {
     private fun parseIsoToMillis(iso: String?): Long? {
         if (iso.isNullOrBlank()) return null
         return try {
-            java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.getDefault())
-                .parse(iso.substringBefore("."))?.time
+            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US)
+            if (iso.endsWith("Z") || iso.contains("+")) {
+                sdf.timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
+            sdf.parse(iso.substringBefore(".").substringBefore("Z"))?.time
         } catch (_: Exception) { null }
     }
 }
