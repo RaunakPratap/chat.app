@@ -87,6 +87,7 @@ class MainActivity : FragmentActivity() {
         Coil.setImageLoader(
             ImageLoader.Builder(applicationContext)
                 .okHttpClient(coilClient)
+                .crossfade(true)
                 .build()
         )
 
@@ -180,6 +181,7 @@ private fun AppContent(
     val pinnedChats by tokenManager.pinnedChatsFlow.collectAsState(initial = emptySet())
     val archivedChats by tokenManager.archivedChatsFlow.collectAsState(initial = emptySet())
     val incognitoKeyboard by tokenManager.incognitoKeyboardFlow.collectAsState(initial = false)
+    val blockedUsers by repository.blockedUsers.collectAsState()
 
     // Shake to Delete (Emergency Anti-snatch Wipe) Sensor
     val context = LocalContext.current
@@ -564,6 +566,8 @@ private fun AppContent(
                     myUser = myUser ?: User(id = myUserId, phone = myPhone),
                     settings = settingsState,
                     screenshotBlockEnabled = screenshotBlock,
+                    backendBaseUrl = repository.getCurrentBaseUrl(),
+                    isConnected = isConnected,
                     shakeToDeleteEnabled = shakeEnabled,
                     shakeDeleteMode = shakeMode,
                     shakeSensitivity = shakeSensitivity,
@@ -623,13 +627,23 @@ private fun AppContent(
                     },
                     onDeleteAccount = { password ->
                         val res = repository.deleteAccount(password)
-                        if (res.first) {
+                            if (res.first) {
                             isLoggedIn = false
                             navController.navigate(Screen.Login.route) {
                                 popUpTo(Screen.ChatList.route) { inclusive = true }
                             }
                         }
                         res
+                    },
+                    blockedUsers = blockedUsers,
+                    onRefreshBlockedUsers = {
+                        repository.refreshBlockedUsers()
+                    },
+                    onUnblockUser = { targetId ->
+                        repository.unblockUser(targetId)
+                    },
+                    onRegisterRecoveryDevice = {
+                        repository.registerTrustedRecoveryDevice()
                     }
                 )
             }
@@ -726,6 +740,12 @@ private fun AppContent(
                     wallpaper = settingsState.wallpaper,
                     glassUi = settingsState.glassUi,
                     readReceiptsEnabled = settingsState.readReceipts,
+                    enterToSend = settingsState.enterToSend,
+                    fontSize = settingsState.fontSize,
+                    messageDensity = settingsState.messageDensity,
+                    compactBubbles = settingsState.compactBubbles,
+                    animations = settingsState.animations,
+                    autoDownloadMedia = settingsState.autoDownloadMedia,
                     isBlocked = chatItem?.blocked ?: false,
                     isMuted = chatItem?.muted ?: false,
                     incognitoKeyboard = incognitoKeyboard,

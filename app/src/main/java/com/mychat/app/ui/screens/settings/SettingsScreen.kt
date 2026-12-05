@@ -1,9 +1,13 @@
 package com.mychat.app.ui.screens.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -13,6 +17,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
@@ -20,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,14 +37,30 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.annotation.ExperimentalCoilApi
 import coil.imageLoader
 import com.mychat.app.model.SessionInfo
 import com.mychat.app.model.User
 import com.mychat.app.model.UserSettings
+import com.mychat.app.ui.components.FullScreenImageViewer
 import com.mychat.app.ui.components.UserAvatar
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+enum class SettingsCategory(
+    val title: String,
+    val subtitle: String,
+    val icon: ImageVector
+) {
+    ACCOUNT("Account", "Profile photo, display name, password, sessions", Icons.Default.Person),
+    PRIVACY_SECURITY("Privacy & Security", "Read receipts, visibility, App Lock, blocked", Icons.Default.Lock),
+    NOTIFICATIONS("Notifications", "Push alerts, previews, vibration, sound", Icons.Default.Notifications),
+    CHATS_MEDIA("Chats & Media", "Enter to send, incognito keyboard, auto-download", Icons.Default.Forum),
+    APPEARANCE("Appearance", "Theme, wallpaper, font size, density, glass UI", Icons.Default.Palette),
+    STORAGE("Storage", "Image & media cache management", Icons.Default.Storage),
+    ABOUT("About", "App version, server status, help & policies", Icons.Default.Info)
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalCoilApi::class)
 @Composable
 fun SettingsScreen(
     myUser: User?,
@@ -49,6 +71,8 @@ fun SettingsScreen(
     onUploadDp: (ByteArray, String) -> Unit,
     onBack: () -> Unit,
     onLogout: () -> Unit,
+    backendBaseUrl: String = "",
+    isConnected: Boolean = false,
     shakeToDeleteEnabled: Boolean = true,
     shakeDeleteMode: String = "current",
     shakeSensitivity: String = "medium",
@@ -62,12 +86,27 @@ fun SettingsScreen(
     onChangePassword: suspend (String, String) -> Pair<Boolean, String?> = { _, _ -> Pair(false, null) },
     onLoadSessions: suspend () -> List<SessionInfo> = { emptyList() },
     onRevokeOtherSessions: suspend () -> Boolean = { false },
-    onDeleteAccount: suspend (String) -> Pair<Boolean, String?> = { Pair(false, null) }
+    onDeleteAccount: suspend (String) -> Pair<Boolean, String?> = { Pair(false, null) },
+    blockedUsers: List<User> = emptyList(),
+    onRefreshBlockedUsers: () -> Unit = {},
+    onUnblockUser: suspend (String) -> Boolean = { false },
+    onRegisterRecoveryDevice: suspend () -> Pair<Boolean, String?> = { Pair(false, null) }
 ) {
     val accent = Color(0xFF0B8C72)
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    var activeCategory by rememberSaveable { mutableStateOf<SettingsCategory?>(null) }
+    BackHandler(enabled = activeCategory != null) {
+        activeCategory = null
+    }
+
+    var viewingDpUrl by remember { mutableStateOf<String?>(null) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var showEditNameDialog by remember { mutableStateOf(false) }
-    var editNameText by remember { mutableStateOf(myUser?.displayName ?: "") }
+    var editNameText by remember(myUser?.displayName) { mutableStateOf(myUser?.displayName ?: "") }
+
     var showPinSetupDialog by remember { mutableStateOf(false) }
     var newPinText by remember { mutableStateOf("") }
     var pinSetupError by remember { mutableStateOf<String?>(null) }
@@ -81,16 +120,12 @@ fun SettingsScreen(
     var sessionsList by remember { mutableStateOf<List<SessionInfo>>(emptyList()) }
     var sessionsLoading by remember { mutableStateOf(false) }
 
+    var showBlockedDialog by remember { mutableStateOf(false) }
+    var recoveryTokenResult by remember { mutableStateOf<String?>(null) }
+
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
     var deletePassText by remember { mutableStateOf("") }
     var deleteAccountError by remember { mutableStateOf<String?>(null) }
-
-    var infoDialogTitle by remember { mutableStateOf<String?>(null) }
-    var infoDialogBody by remember { mutableStateOf("") }
-
-    val context = LocalContext.current
-    val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -102,11 +137,35 @@ fun SettingsScreen(
                 inputStream?.close()
                 if (bytes != null && bytes.isNotEmpty()) {
                     onUploadDp(bytes, "profile_${System.currentTimeMillis()}.jpg")
+                    scope.launch { snackbarHostState.showSnackbar("Uploading profile photo…") }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
+                scope.launch { snackbarHostState.showSnackbar("Could not read selected image") }
             }
         }
+    }
+
+    fun openExternalPage(path: String) {
+        val cleanBase = backendBaseUrl.trimEnd('/')
+        if (cleanBase.isBlank()) {
+            scope.launch { snackbarHostState.showSnackbar("Backend URL unavailable right now") }
+            return
+        }
+        val targetUri = Uri.parse("$cleanBase/$path")
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, targetUri))
+        }.onFailure {
+            scope.launch { snackbarHostState.showSnackbar("No browser app available to open $targetUri") }
+        }
+    }
+
+    viewingDpUrl?.let { dpUrl ->
+        FullScreenImageViewer(
+            imageUrl = dpUrl,
+            title = myUser?.displayName ?: "Profile Photo",
+            onDismiss = { viewingDpUrl = null }
+        )
     }
 
     if (showLogoutConfirm) {
@@ -122,9 +181,7 @@ fun SettingsScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Log Out")
-                }
+                ) { Text("Log Out") }
             },
             dismissButton = {
                 TextButton(onClick = { showLogoutConfirm = false }) { Text("Cancel") }
@@ -149,14 +206,15 @@ fun SettingsScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        onUpdateName(editNameText)
-                        showEditNameDialog = false
+                        if (editNameText.trim().isNotEmpty()) {
+                            onUpdateName(editNameText.trim())
+                            showEditNameDialog = false
+                            scope.launch { snackbarHostState.showSnackbar("Display name updated") }
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = accent),
                     shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Save")
-                }
+                ) { Text("Save") }
             },
             dismissButton = {
                 TextButton(onClick = { showEditNameDialog = false }) { Text("Cancel") }
@@ -171,14 +229,23 @@ fun SettingsScreen(
             title = { Text("Set 4-Digit App Lock PIN", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Choose a 4-digit PIN (stored securely as a salted SHA-256 hash).", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "Choose a 4-digit PIN (stored locally as a salted SHA-256 hash).",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     OutlinedTextField(
                         value = newPinText,
-                        onValueChange = { if (it.length <= 4 && it.all { ch -> ch.isDigit() }) { newPinText = it; pinSetupError = null } },
+                        onValueChange = {
+                            if (it.length <= 4 && it.all { ch -> ch.isDigit() }) {
+                                newPinText = it
+                                pinSetupError = null
+                            }
+                        },
                         label = { Text("4-Digit PIN") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         shape = RoundedCornerShape(12.dp)
                     )
                     pinSetupError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
@@ -201,7 +268,9 @@ fun SettingsScreen(
                 ) { Text("Save PIN") }
             },
             dismissButton = {
-                TextButton(onClick = { showPinSetupDialog = false; newPinText = ""; pinSetupError = null }) { Text("Cancel") }
+                TextButton(onClick = { showPinSetupDialog = false; newPinText = ""; pinSetupError = null }) {
+                    Text("Cancel")
+                }
             }
         )
     }
@@ -278,7 +347,11 @@ fun SettingsScreen(
                                     fontWeight = if (s.current) FontWeight.Bold else FontWeight.Normal,
                                     fontSize = 13.sp
                                 )
-                                Text("Started: ${s.createdAt.take(19).replace('T', ' ')}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    "Started: ${s.createdAt.take(19).replace('T', ' ')}",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }
@@ -296,6 +369,76 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showSessionsDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showBlockedDialog) {
+        AlertDialog(
+            onDismissRequest = { showBlockedDialog = false },
+            title = { Text("Blocked Contacts", fontWeight = FontWeight.Bold) },
+            text = {
+                if (blockedUsers.isEmpty()) {
+                    Text("No blocked users.", fontSize = 13.sp)
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(blockedUsers.size) { idx ->
+                            val bu = blockedUsers[idx]
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(bu.displayName, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                                    if (bu.phone.isNotBlank()) {
+                                        Text(bu.phone, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                TextButton(onClick = {
+                                    scope.launch {
+                                        if (onUnblockUser(bu.id)) {
+                                            onRefreshBlockedUsers()
+                                            snackbarHostState.showSnackbar("Unblocked ${bu.displayName}")
+                                        }
+                                    }
+                                }) { Text("Unblock") }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBlockedDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    recoveryTokenResult?.let { tok ->
+        AlertDialog(
+            onDismissRequest = { recoveryTokenResult = null },
+            title = { Text("Trusted Recovery Token", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "This device is now trusted for password recovery. Keep this token safe if you reset your password from the login screen:",
+                        fontSize = 12.5.sp
+                    )
+                    SelectionContainerBox(tok)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("recovery_token", tok))
+                        recoveryTokenResult = null
+                        scope.launch { snackbarHostState.showSnackbar("Recovery token copied") }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accent)
+                ) { Text("Copy & Close") }
+            },
+            dismissButton = {
+                TextButton(onClick = { recoveryTokenResult = null }) { Text("Close") }
             }
         )
     }
@@ -338,15 +481,6 @@ fun SettingsScreen(
         )
     }
 
-    infoDialogTitle?.let { title ->
-        AlertDialog(
-            onDismissRequest = { infoDialogTitle = null },
-            title = { Text(title, fontWeight = FontWeight.Bold) },
-            text = { Text(infoDialogBody, fontSize = 13.sp) },
-            confirmButton = { TextButton(onClick = { infoDialogTitle = null }) { Text("OK") } }
-        )
-    }
-
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
@@ -358,582 +492,676 @@ fun SettingsScreen(
                         .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = {
+                        if (activeCategory != null) activeCategory = null else onBack()
+                    }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                     Column(Modifier.weight(1f)) {
-                        Text("Settings", fontWeight = FontWeight(850), fontSize = 20.sp)
-                        Text("Preferences & Security", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            activeCategory?.title ?: "Settings",
+                            fontWeight = FontWeight(850),
+                            fontSize = 20.sp
+                        )
+                        Text(
+                            activeCategory?.subtitle ?: "Manage account, privacy, appearance & more",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
         }
     ) { padding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .background(MaterialTheme.colorScheme.background)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-
-            // ── PROFILE ──────────────────────────────────────────────────────
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(MaterialTheme.colorScheme.surface)
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp))
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Box(modifier = Modifier.clickable { imagePickerLauncher.launch("image/*") }) {
-                        UserAvatar(name = myUser?.displayName ?: "User", dp = myUser?.dp, size = 64.dp)
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(accent)
-                                .align(Alignment.BottomEnd),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.CameraAlt, contentDescription = "Change DP", tint = Color.White, modifier = Modifier.size(14.dp))
-                        }
-                    }
-                    Column(Modifier.weight(1f).clickable { showEditNameDialog = true }) {
-                        Text(myUser?.displayName ?: "MyChat User", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                        Text(myUser?.phone ?: "", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "Tap name to edit · Tap photo to change DP",
-                            fontSize = 11.sp,
-                            color = accent,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-            }
-
-            // ── APPEARANCE ───────────────────────────────────────────────────
-            item { SectionHeader("APPEARANCE") }
-
-            item {
-                SettingCard {
-                    // App Theme
-                    SettingOptionItem(
-                        icon = Icons.Default.Palette,
-                        title = "App Theme",
-                        currentValue = settings.theme.replaceFirstChar { it.uppercase() },
-                        onClick = {
-                            val next = when (settings.theme) {
-                                "light" -> "dark"
-                                "dark" -> "system"
-                                else -> "light"
+        val selectedCat = activeCategory
+        if (selectedCat == null) {
+            // ── OVERVIEW SCREEN ──────────────────────────────────────────────
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .background(MaterialTheme.colorScheme.background)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp))
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Box {
+                            Box(
+                                modifier = Modifier.clickable {
+                                    val dpUrl = myUser?.dp
+                                    if (!dpUrl.isNullOrBlank()) {
+                                        viewingDpUrl = dpUrl
+                                    } else {
+                                        scope.launch { snackbarHostState.showSnackbar("No profile photo set yet. Tap camera to upload.") }
+                                    }
+                                }
+                            ) {
+                                UserAvatar(name = myUser?.displayName ?: "User", dp = myUser?.dp, size = 64.dp)
                             }
-                            onUpdateSetting("theme", next)
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    // Chat Wallpaper
-                    SettingOptionItem(
-                        icon = Icons.Default.Wallpaper,
-                        title = "Chat Wallpaper",
-                        currentValue = settings.wallpaper.replaceFirstChar { it.uppercase() },
-                        onClick = {
-                            val next = when (settings.wallpaper) {
-                                "classic" -> "minimal"
-                                "minimal" -> "dark"
-                                "dark" -> "nature"
-                                else -> "classic"
-                            }
-                            onUpdateSetting("wallpaper", next)
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    // Message Density
-                    SettingOptionItem(
-                        icon = Icons.Default.FormatLineSpacing,
-                        title = "Message Density",
-                        currentValue = settings.messageDensity.replaceFirstChar { it.uppercase() },
-                        onClick = {
-                            val next = when (settings.messageDensity) {
-                                "comfortable" -> "compact"
-                                "compact" -> "cozy"
-                                else -> "comfortable"
-                            }
-                            onUpdateSetting("message_density", next)
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    // Compact Bubbles
-                    SettingSwitchItem(
-                        icon = Icons.Default.ChatBubbleOutline,
-                        title = "Compact Bubbles",
-                        subtitle = "Reduce padding inside message bubbles",
-                        checked = settings.compactBubbles,
-                        onCheckedChange = { onUpdateSetting("compact_bubbles", it) }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    // Bubble Animations
-                    SettingSwitchItem(
-                        icon = Icons.Default.Animation,
-                        title = "Bubble Animations",
-                        subtitle = "Smooth UI transitions and bubble animations",
-                        checked = settings.animations,
-                        onCheckedChange = { onUpdateSetting("animations", it) }
-                    )
-                }
-            }
-
-            // ── 🔐 APP LOCK ──────────────────────────────────────────────────
-            item { SectionHeader("🔐 APP LOCK") }
-
-            item {
-                SettingCard {
-                    SettingSwitchItem(
-                        icon = Icons.Default.Fingerprint,
-                        title = "App Lock",
-                        subtitle = "Use biometric or custom 4-digit PIN to unlock app",
-                        checked = appLockEnabled,
-                        onCheckedChange = { enabled ->
-                            if (enabled && !hasAppLockPin) {
-                                newPinText = ""
-                                pinSetupError = null
-                                showPinSetupDialog = true
-                            } else {
-                                onSetAppLock(enabled, null)
-                            }
-                        }
-                    )
-                    if (appLockEnabled || hasAppLockPin) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        SettingClickItem(
-                            icon = Icons.Default.Pin,
-                            title = "Change App Lock PIN",
-                            subtitle = "Update your 4-digit security PIN",
-                            onClick = {
-                                newPinText = ""
-                                pinSetupError = null
-                                showPinSetupDialog = true
-                            }
-                        )
-                    }
-                }
-            }
-
-            // ── SECURITY & PRIVACY ───────────────────────────────────────────
-            item { SectionHeader("SECURITY & PRIVACY") }
-
-            item {
-                SettingCard {
-                    SettingSwitchItem(
-                        icon = Icons.Default.Security,
-                        title = "Block Screenshots & Screen Recording",
-                        subtitle = "Prevents screenshots, screen recording, and app switcher preview",
-                        checked = screenshotBlockEnabled,
-                        onCheckedChange = onToggleScreenshotBlock
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingSwitchItem(
-                        icon = Icons.Default.DoneAll,
-                        title = "Read Receipts",
-                        subtitle = "Show blue checkmarks when messages are read",
-                        checked = settings.readReceipts,
-                        onCheckedChange = { onUpdateSetting("read_receipts", it) }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingSwitchItem(
-                        icon = Icons.Default.Edit,
-                        title = "Typing Indicator",
-                        subtitle = "Show when you are typing a message",
-                        checked = settings.typingIndicator,
-                        onCheckedChange = { onUpdateSetting("typing_indicator", it) }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingOptionItem(
-                        icon = Icons.Default.AccessTime,
-                        title = "Last Seen Visibility",
-                        currentValue = settings.lastSeenVisibility.replaceFirstChar { it.uppercase() },
-                        onClick = {
-                            val next = when (settings.lastSeenVisibility) {
-                                "everyone" -> "contacts"
-                                "contacts" -> "nobody"
-                                else -> "everyone"
-                            }
-                            onUpdateSetting("last_seen_visibility", next)
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingOptionItem(
-                        icon = Icons.Default.WifiFind,
-                        title = "Online Visibility",
-                        currentValue = settings.onlineVisibility.replaceFirstChar { it.uppercase() },
-                        onClick = {
-                            val next = when (settings.onlineVisibility) {
-                                "everyone" -> "contacts"
-                                "contacts" -> "nobody"
-                                else -> "everyone"
-                            }
-                            onUpdateSetting("online_visibility", next)
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingOptionItem(
-                        icon = Icons.Default.Person,
-                        title = "Profile Photo Visibility",
-                        currentValue = settings.dpVisibility.replaceFirstChar { it.uppercase() },
-                        onClick = {
-                            val next = when (settings.dpVisibility) {
-                                "everyone" -> "contacts"
-                                "contacts" -> "nobody"
-                                else -> "everyone"
-                            }
-                            onUpdateSetting("dp_visibility", next)
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingOptionItem(
-                        icon = Icons.Default.Circle,
-                        title = "Status Visibility",
-                        currentValue = settings.statusVisibility.replaceFirstChar { it.uppercase() },
-                        onClick = {
-                            val next = when (settings.statusVisibility) {
-                                "everyone" -> "contacts"
-                                "contacts" -> "nobody"
-                                else -> "everyone"
-                            }
-                            onUpdateSetting("status_visibility", next)
-                        }
-                    )
-                }
-            }
-
-            // ── ANTI-SNATCH & EMERGENCY WIPE ─────────────────────────────────
-            item { SectionHeader("🛡️ ANTI-SNATCH & EMERGENCY WIPE (SHAKE)") }
-
-            item {
-                SettingCard {
-                    SettingSwitchItem(
-                        icon = Icons.Default.Vibration,
-                        title = "Shake to Delete Chat",
-                        subtitle = "Phone chheenne par ya emergency mein hilte hi chat turant delete ho jayegi",
-                        checked = shakeToDeleteEnabled,
-                        onCheckedChange = { isEnabled ->
-                            onUpdateShakeSettings(isEnabled, shakeDeleteMode, shakeSensitivity)
-                            scope.launch {
-                                snackbarHostState.showSnackbar(
-                                    if (isEnabled) "Emergency Shake to Delete activated!"
-                                    else "Shake to Delete disabled."
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(accent)
+                                    .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                                    .align(Alignment.BottomEnd)
+                                    .clickable { imagePickerLauncher.launch("image/*") },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.CameraAlt,
+                                    contentDescription = "Change DP",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp)
                                 )
                             }
                         }
-                    )
-                    if (shakeToDeleteEnabled) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        SettingOptionItem(
-                            icon = Icons.Default.DeleteSweep,
-                            title = "Wipe Target",
-                            currentValue = when (shakeDeleteMode) {
-                                "current" -> "Current Open Chat"
-                                "selected" -> "Emergency Contacts"
-                                else -> "All Chats (Panic Wipe)"
-                            },
-                            onClick = {
-                                val next = when (shakeDeleteMode) {
-                                    "current" -> "all"
-                                    "all" -> "selected"
-                                    else -> "current"
-                                }
-                                onUpdateShakeSettings(shakeToDeleteEnabled, next, shakeSensitivity)
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { showEditNameDialog = true }
+                        ) {
+                            Text(myUser?.displayName ?: "MyChat User", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text(myUser?.phone ?: "", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Tap photo to view · Tap camera to change",
+                                fontSize = 11.sp,
+                                color = accent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    SettingCard {
+                        SettingsCategory.entries.forEachIndexed { idx, cat ->
+                            if (idx > 0) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                             }
-                        )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        SettingOptionItem(
-                            icon = Icons.Default.Speed,
-                            title = "Shake Sensitivity",
-                            currentValue = when (shakeSensitivity) {
-                                "high" -> "High (Quick Snatch / Fast Jerk)"
-                                "low" -> "Low (Firm Shake Only)"
-                                else -> "Medium (Recommended)"
-                            },
-                            onClick = {
-                                val next = when (shakeSensitivity) {
-                                    "medium" -> "high"
-                                    "high" -> "low"
-                                    else -> "medium"
-                                }
-                                onUpdateShakeSettings(shakeToDeleteEnabled, shakeDeleteMode, next)
-                            }
-                        )
+                            SettingClickItem(
+                                icon = cat.icon,
+                                title = cat.title,
+                                subtitle = cat.subtitle,
+                                onClick = { activeCategory = cat }
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    Button(
+                        onClick = { showLogoutConfirm = true },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.12f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Logout, null, tint = MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Log Out of MyChat", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
                     }
                 }
             }
-
-            // ── NOTIFICATIONS ────────────────────────────────────────────────
-            item { SectionHeader("NOTIFICATIONS") }
-
-            item {
-                SettingCard {
-                    SettingSwitchItem(
-                        icon = Icons.Default.Notifications,
-                        title = "Push Notifications",
-                        subtitle = "Receive notifications for new messages",
-                        checked = settings.notifications,
-                        onCheckedChange = { onUpdateSetting("notifications", it) }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingSwitchItem(
-                        icon = Icons.Default.Preview,
-                        title = "Notification Previews",
-                        subtitle = "Show message text in notification banner",
-                        checked = settings.notificationPreview,
-                        onCheckedChange = { onUpdateSetting("notification_preview", it) }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingSwitchItem(
-                        icon = Icons.Default.Vibration,
-                        title = "Vibrate on Message",
-                        subtitle = "Vibrate device when new message arrives",
-                        checked = settings.notificationVibrate,
-                        onCheckedChange = { onUpdateSetting("notification_vibrate", it) }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingClickItem(
-                        icon = Icons.Default.MusicNote,
-                        title = "Notification Sound",
-                        subtitle = "Open Android notification channel settings",
-                        onClick = {
-                            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
-                                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                    putExtra(Settings.EXTRA_CHANNEL_ID, "mychat_channel")
+        } else {
+            // ── CATEGORY DETAIL SCREEN ───────────────────────────────────────
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .background(MaterialTheme.colorScheme.background)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                when (selectedCat) {
+                    SettingsCategory.ACCOUNT -> {
+                        item {
+                            SettingCard {
+                                if (!myUser?.dp.isNullOrBlank()) {
+                                    SettingClickItem(
+                                        icon = Icons.Default.AccountCircle,
+                                        title = "View Profile Photo",
+                                        subtitle = "Open full-screen DP preview",
+                                        onClick = { viewingDpUrl = myUser?.dp }
+                                    )
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                 }
+                                SettingClickItem(
+                                    icon = Icons.Default.CameraAlt,
+                                    title = "Change Profile Photo",
+                                    subtitle = "Pick and upload a new profile picture",
+                                    onClick = { imagePickerLauncher.launch("image/*") }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingClickItem(
+                                    icon = Icons.Default.Edit,
+                                    title = "Edit Profile Name",
+                                    subtitle = myUser?.displayName ?: "Change your display name",
+                                    onClick = { showEditNameDialog = true }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingClickItem(
+                                    icon = Icons.Default.Lock,
+                                    title = "Change Password",
+                                    subtitle = "Update your account password",
+                                    onClick = {
+                                        curPassText = ""
+                                        newPassText = ""
+                                        changePassError = null
+                                        showChangePassDialog = true
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingClickItem(
+                                    icon = Icons.Default.Devices,
+                                    title = "Active Sessions",
+                                    subtitle = "View and sign out logged-in devices",
+                                    onClick = {
+                                        showSessionsDialog = true
+                                        sessionsLoading = true
+                                        scope.launch {
+                                            sessionsList = onLoadSessions()
+                                            sessionsLoading = false
+                                        }
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingClickItem(
+                                    icon = Icons.Default.DeleteForever,
+                                    title = "Delete Account",
+                                    subtitle = "Permanently delete your account and data",
+                                    onClick = {
+                                        deletePassText = ""
+                                        deleteAccountError = null
+                                        showDeleteAccountDialog = true
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    SettingsCategory.PRIVACY_SECURITY -> {
+                        item { SectionHeader("PRIVACY") }
+                        item {
+                            SettingCard {
+                                SettingSwitchItem(
+                                    icon = Icons.Default.DoneAll,
+                                    title = "Read Receipts",
+                                    subtitle = "Show blue checkmarks when messages are read",
+                                    checked = settings.readReceipts,
+                                    onCheckedChange = { onUpdateSetting("read_receipts", it) }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingSwitchItem(
+                                    icon = Icons.Default.Edit,
+                                    title = "Typing Indicator",
+                                    subtitle = "Show when you are typing a message",
+                                    checked = settings.typingIndicator,
+                                    onCheckedChange = { onUpdateSetting("typing_indicator", it) }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingOptionItem(
+                                    icon = Icons.Default.AccessTime,
+                                    title = "Last Seen Visibility",
+                                    currentValue = settings.lastSeenVisibility.replaceFirstChar { it.uppercase() },
+                                    onClick = {
+                                        val next = when (settings.lastSeenVisibility) {
+                                            "everyone" -> "contacts"
+                                            "contacts" -> "nobody"
+                                            else -> "everyone"
+                                        }
+                                        onUpdateSetting("last_seen_visibility", next)
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingOptionItem(
+                                    icon = Icons.Default.WifiFind,
+                                    title = "Online Visibility",
+                                    currentValue = settings.onlineVisibility.replaceFirstChar { it.uppercase() },
+                                    onClick = {
+                                        val next = when (settings.onlineVisibility) {
+                                            "everyone" -> "contacts"
+                                            "contacts" -> "nobody"
+                                            else -> "everyone"
+                                        }
+                                        onUpdateSetting("online_visibility", next)
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingOptionItem(
+                                    icon = Icons.Default.Person,
+                                    title = "Profile Photo Visibility",
+                                    currentValue = settings.dpVisibility.replaceFirstChar { it.uppercase() },
+                                    onClick = {
+                                        val next = when (settings.dpVisibility) {
+                                            "everyone" -> "contacts"
+                                            "contacts" -> "nobody"
+                                            else -> "everyone"
+                                        }
+                                        onUpdateSetting("dp_visibility", next)
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingOptionItem(
+                                    icon = Icons.Default.Circle,
+                                    title = "Status Visibility",
+                                    currentValue = settings.statusVisibility.replaceFirstChar { it.uppercase() },
+                                    onClick = {
+                                        val next = when (settings.statusVisibility) {
+                                            "everyone" -> "contacts"
+                                            "contacts" -> "nobody"
+                                            else -> "everyone"
+                                        }
+                                        onUpdateSetting("status_visibility", next)
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingClickItem(
+                                    icon = Icons.Default.Block,
+                                    title = "Blocked Contacts",
+                                    subtitle = "View and unblock blocked users",
+                                    onClick = {
+                                        onRefreshBlockedUsers()
+                                        showBlockedDialog = true
+                                    }
+                                )
+                            }
+                        }
+
+                        item { SectionHeader("SECURITY") }
+                        item {
+                            SettingCard {
+                                SettingSwitchItem(
+                                    icon = Icons.Default.Fingerprint,
+                                    title = "App Lock",
+                                    subtitle = "Use biometric or custom 4-digit PIN to unlock app",
+                                    checked = appLockEnabled,
+                                    onCheckedChange = { enabled ->
+                                        if (enabled && !hasAppLockPin) {
+                                            newPinText = ""
+                                            pinSetupError = null
+                                            showPinSetupDialog = true
+                                        } else {
+                                            onSetAppLock(enabled, null)
+                                        }
+                                    }
+                                )
+                                if (appLockEnabled || hasAppLockPin) {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                    SettingClickItem(
+                                        icon = Icons.Default.Pin,
+                                        title = "Change App Lock PIN",
+                                        subtitle = "Update your 4-digit security PIN",
+                                        onClick = {
+                                            newPinText = ""
+                                            pinSetupError = null
+                                            showPinSetupDialog = true
+                                        }
+                                    )
+                                }
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingSwitchItem(
+                                    icon = Icons.Default.Security,
+                                    title = "Block Screenshots & Screen Recording",
+                                    subtitle = "Prevents screenshots and app switcher preview",
+                                    checked = screenshotBlockEnabled,
+                                    onCheckedChange = onToggleScreenshotBlock
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingClickItem(
+                                    icon = Icons.Default.VerifiedUser,
+                                    title = "Trusted Device Recovery",
+                                    subtitle = "Register this device and generate a recovery token",
+                                    onClick = {
+                                        scope.launch {
+                                            val (ok, tokenOrErr) = onRegisterRecoveryDevice()
+                                            if (ok && !tokenOrErr.isNullOrBlank()) {
+                                                recoveryTokenResult = tokenOrErr
+                                            } else {
+                                                snackbarHostState.showSnackbar(tokenOrErr ?: "Failed to register recovery device")
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                        }
+
+                        item { SectionHeader("ANTI-SNATCH & EMERGENCY WIPE") }
+                        item {
+                            SettingCard {
+                                SettingSwitchItem(
+                                    icon = Icons.Default.Vibration,
+                                    title = "Shake to Delete Chat",
+                                    subtitle = "Automatically wipe selected chats on strong shake",
+                                    checked = shakeToDeleteEnabled,
+                                    onCheckedChange = { isEnabled ->
+                                        onUpdateShakeSettings(isEnabled, shakeDeleteMode, shakeSensitivity)
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(
+                                                if (isEnabled) "Emergency Shake to Delete activated!"
+                                                else "Shake to Delete disabled."
+                                            )
+                                        }
+                                    }
+                                )
+                                if (shakeToDeleteEnabled) {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                    SettingOptionItem(
+                                        icon = Icons.Default.DeleteSweep,
+                                        title = "Wipe Target",
+                                        currentValue = when (shakeDeleteMode) {
+                                            "current" -> "Current Open Chat"
+                                            "selected" -> "Emergency Contacts"
+                                            else -> "All Chats (Panic Wipe)"
+                                        },
+                                        onClick = {
+                                            val next = when (shakeDeleteMode) {
+                                                "current" -> "all"
+                                                "all" -> "selected"
+                                                else -> "current"
+                                            }
+                                            onUpdateShakeSettings(shakeToDeleteEnabled, next, shakeSensitivity)
+                                        }
+                                    )
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                    SettingOptionItem(
+                                        icon = Icons.Default.Speed,
+                                        title = "Shake Sensitivity",
+                                        currentValue = when (shakeSensitivity) {
+                                            "high" -> "High (Quick Snatch)"
+                                            "low" -> "Low (Firm Shake)"
+                                            else -> "Medium"
+                                        },
+                                        onClick = {
+                                            val next = when (shakeSensitivity) {
+                                                "medium" -> "high"
+                                                "high" -> "low"
+                                                else -> "medium"
+                                            }
+                                            onUpdateShakeSettings(shakeToDeleteEnabled, shakeDeleteMode, next)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    SettingsCategory.NOTIFICATIONS -> {
+                        item {
+                            SettingCard {
+                                SettingSwitchItem(
+                                    icon = Icons.Default.Notifications,
+                                    title = "Push Notifications",
+                                    subtitle = "Receive notifications for new messages",
+                                    checked = settings.notifications,
+                                    onCheckedChange = { onUpdateSetting("notifications", it) }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingSwitchItem(
+                                    icon = Icons.Default.Preview,
+                                    title = "Notification Previews",
+                                    subtitle = "Show message text in notification banner",
+                                    checked = settings.notificationPreview,
+                                    onCheckedChange = { onUpdateSetting("notification_preview", it) }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingSwitchItem(
+                                    icon = Icons.Default.Vibration,
+                                    title = "Vibrate on Message",
+                                    subtitle = "Vibrate device when new message arrives",
+                                    checked = settings.notificationVibrate,
+                                    onCheckedChange = { onUpdateSetting("notification_vibrate", it) }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingClickItem(
+                                    icon = Icons.Default.MusicNote,
+                                    title = "Notification Sound",
+                                    subtitle = "Open Android notification channel settings",
+                                    onClick = {
+                                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                                                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                                putExtra(Settings.EXTRA_CHANNEL_ID, "mychat_channel")
+                                            }
+                                        } else {
+                                            Intent(
+                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                Uri.parse("package:${context.packageName}")
+                                            )
+                                        }
+                                        runCatching { context.startActivity(intent) }
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    SettingsCategory.CHATS_MEDIA -> {
+                        item {
+                            SettingCard {
+                                SettingSwitchItem(
+                                    icon = Icons.AutoMirrored.Filled.Send,
+                                    title = "Enter to Send",
+                                    subtitle = "Pressing Enter sends the message immediately",
+                                    checked = settings.enterToSend,
+                                    onCheckedChange = { onUpdateSetting("enter_to_send", it) }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingSwitchItem(
+                                    icon = Icons.Default.KeyboardHide,
+                                    title = "Incognito Keyboard",
+                                    subtitle = "Disable autocorrect and keyboard suggestions",
+                                    checked = incognitoKeyboard,
+                                    onCheckedChange = onToggleIncognitoKeyboard
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingSwitchItem(
+                                    icon = Icons.Default.Download,
+                                    title = "Auto-download Media",
+                                    subtitle = "Automatically load incoming images in chats",
+                                    checked = settings.autoDownloadMedia,
+                                    onCheckedChange = { onUpdateSetting("auto_download_media", it) }
+                                )
+                            }
+                        }
+                    }
+
+                    SettingsCategory.APPEARANCE -> {
+                        item {
+                            SettingCard {
+                                SettingOptionItem(
+                                    icon = Icons.Default.Palette,
+                                    title = "App Theme",
+                                    currentValue = settings.theme.replaceFirstChar { it.uppercase() },
+                                    onClick = {
+                                        val next = when (settings.theme) {
+                                            "light" -> "dark"
+                                            "dark" -> "system"
+                                            else -> "light"
+                                        }
+                                        onUpdateSetting("theme", next)
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingOptionItem(
+                                    icon = Icons.Default.Wallpaper,
+                                    title = "Chat Wallpaper",
+                                    currentValue = settings.wallpaper.replaceFirstChar { it.uppercase() },
+                                    onClick = {
+                                        val next = when (settings.wallpaper) {
+                                            "classic" -> "minimal"
+                                            "minimal" -> "dark"
+                                            "dark" -> "nature"
+                                            else -> "classic"
+                                        }
+                                        onUpdateSetting("wallpaper", next)
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingOptionItem(
+                                    icon = Icons.Default.TextFields,
+                                    title = "Font Size",
+                                    currentValue = settings.fontSize.replaceFirstChar { it.uppercase() },
+                                    onClick = {
+                                        val next = when (settings.fontSize) {
+                                            "small" -> "medium"
+                                            "medium" -> "large"
+                                            else -> "small"
+                                        }
+                                        onUpdateSetting("font_size", next)
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingOptionItem(
+                                    icon = Icons.Default.FormatLineSpacing,
+                                    title = "Message Density",
+                                    currentValue = settings.messageDensity.replaceFirstChar { it.uppercase() },
+                                    onClick = {
+                                        val next = when (settings.messageDensity) {
+                                            "compact" -> "comfortable"
+                                            "comfortable" -> "spacious"
+                                            else -> "compact"
+                                        }
+                                        onUpdateSetting("message_density", next)
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingSwitchItem(
+                                    icon = Icons.Default.ChatBubbleOutline,
+                                    title = "Compact Bubbles",
+                                    subtitle = "Reduce padding inside message bubbles",
+                                    checked = settings.compactBubbles,
+                                    onCheckedChange = { onUpdateSetting("compact_bubbles", it) }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingSwitchItem(
+                                    icon = Icons.Default.AutoAwesome,
+                                    title = "Glass UI Effect",
+                                    subtitle = "Apply translucent borders and frosted surfaces",
+                                    checked = settings.glassUi,
+                                    onCheckedChange = { onUpdateSetting("glass_ui", it) }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingSwitchItem(
+                                    icon = Icons.Default.Animation,
+                                    title = "Bubble Animations",
+                                    subtitle = "Smooth scroll and reply transitions",
+                                    checked = settings.animations,
+                                    onCheckedChange = { onUpdateSetting("animations", it) }
+                                )
+                            }
+                        }
+                    }
+
+                    SettingsCategory.STORAGE -> {
+                        item {
+                            val diskBytes = remember { context.imageLoader.diskCache?.size ?: 0L }
+                            val cacheSubtitle = if (diskBytes > 0) {
+                                "Currently using ${"%.2f".format(diskBytes / (1024.0 * 1024.0))} MB on disk"
                             } else {
-                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                                "Free up storage used by cached DPs and media"
                             }
-                            runCatching { context.startActivity(intent) }
-                        }
-                    )
-                }
-            }
-
-            // ── CHAT EXPERIENCE ──────────────────────────────────────────────
-            item { SectionHeader("CHAT EXPERIENCE") }
-
-            item {
-                SettingCard {
-                    SettingSwitchItem(
-                        icon = Icons.AutoMirrored.Filled.Send,
-                        title = "Enter to Send",
-                        subtitle = "Pressing enter key sends the message",
-                        checked = settings.enterToSend,
-                        onCheckedChange = { onUpdateSetting("enter_to_send", it) }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingSwitchItem(
-                        icon = Icons.Default.AutoAwesome,
-                        title = "Glass UI Effect",
-                        subtitle = "Apply frosted glass effect to chat surfaces",
-                        checked = settings.glassUi,
-                        onCheckedChange = { onUpdateSetting("glass_ui", it) }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingOptionItem(
-                        icon = Icons.Default.TextFields,
-                        title = "Font Size",
-                        currentValue = settings.messageDensity.replaceFirstChar { it.uppercase() },
-                        onClick = {
-                            val next = when (settings.messageDensity) {
-                                "comfortable" -> "compact"
-                                "compact" -> "cozy"
-                                else -> "comfortable"
-                            }
-                            onUpdateSetting("message_density", next)
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingSwitchItem(
-                        icon = Icons.Default.KeyboardHide,
-                        title = "Incognito Keyboard",
-                        subtitle = "Disable autocorrect & personalized keyboard suggestions",
-                        checked = incognitoKeyboard,
-                        onCheckedChange = onToggleIncognitoKeyboard
-                    )
-                }
-            }
-
-            // ── STORAGE & DATA ───────────────────────────────────────────────
-            item { SectionHeader("STORAGE & DATA") }
-
-            item {
-                SettingCard {
-                    SettingInfoItem(
-                        icon = Icons.Default.PhoneAndroid,
-                        title = "Auto-download",
-                        subtitle = "Media auto-downloads on WiFi"
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingClickItem(
-                        icon = Icons.Default.Delete,
-                        title = "Clear Cache",
-                        subtitle = "Free up storage used by cached media",
-                        onClick = {
-                            runCatching {
-                                context.imageLoader.memoryCache?.clear()
-                                context.imageLoader.diskCache?.clear()
-                            }
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Image & media cache cleared!")
+                            SettingCard {
+                                SettingClickItem(
+                                    icon = Icons.Default.Delete,
+                                    title = "Clear Image & Media Cache",
+                                    subtitle = cacheSubtitle,
+                                    onClick = {
+                                        runCatching {
+                                            context.imageLoader.memoryCache?.clear()
+                                            context.imageLoader.diskCache?.clear()
+                                        }
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Image & media cache cleared!")
+                                        }
+                                    }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingSwitchItem(
+                                    icon = Icons.Default.Download,
+                                    title = "Auto-download Media",
+                                    subtitle = "Automatically load incoming images in chats",
+                                    checked = settings.autoDownloadMedia,
+                                    onCheckedChange = { onUpdateSetting("auto_download_media", it) }
+                                )
                             }
                         }
-                    )
-                }
-            }
+                    }
 
-            // ── ABOUT ────────────────────────────────────────────────────────
-            item { SectionHeader("ABOUT") }
-
-            item {
-                SettingCard {
-                    SettingInfoItem(
-                        icon = Icons.Default.Info,
-                        title = "App Version",
-                        subtitle = "v1.0.0"
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingClickItem(
-                        icon = Icons.Default.HelpOutline,
-                        title = "Help & Support",
-                        subtitle = "Get help with MyChat",
-                        onClick = {
-                            infoDialogTitle = "Help & Support"
-                            infoDialogBody = "Contact support@mychat.app or check your self-hosted backend /healthz status from Settings."
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingClickItem(
-                        icon = Icons.Default.PrivacyTip,
-                        title = "Privacy Policy",
-                        subtitle = "How your messages, presence & DP are handled",
-                        onClick = {
-                            infoDialogTitle = "Privacy Policy"
-                            infoDialogBody = "MyChat enforces your Read Receipts, Last Seen, Online Visibility, Profile Photo, and Status privacy settings on the server. App Lock PINs are stored locally as salted SHA-256 hashes."
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingClickItem(
-                        icon = Icons.Default.Article,
-                        title = "Terms of Service",
-                        subtitle = "Usage guidelines for MyChat",
-                        onClick = {
-                            infoDialogTitle = "Terms of Service"
-                            infoDialogBody = "Messages and media are transmitted via your configured MyChat server. Deleting your account permanently removes your profile, sessions, and owned media."
-                        }
-                    )
-                }
-            }
-
-            // ── ACCOUNT ──────────────────────────────────────────────────────
-            item { SectionHeader("ACCOUNT") }
-
-            item {
-                SettingCard {
-                    SettingClickItem(
-                        icon = Icons.Default.Edit,
-                        title = "Edit Profile Name",
-                        subtitle = "Change your display name",
-                        onClick = { showEditNameDialog = true }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingClickItem(
-                        icon = Icons.Default.Lock,
-                        title = "Change Password",
-                        subtitle = "Update your account password",
-                        onClick = {
-                            curPassText = ""
-                            newPassText = ""
-                            changePassError = null
-                            showChangePassDialog = true
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingClickItem(
-                        icon = Icons.Default.Security,
-                        title = "App & Recovery Security",
-                        subtitle = "Biometric App Lock & trusted-device recovery",
-                        onClick = {
-                            infoDialogTitle = "Account Security"
-                            infoDialogBody = "Enable App Lock above for biometric/PIN protection, and keep your trusted device active for password recovery."
-                        }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingClickItem(
-                        icon = Icons.Default.Devices,
-                        title = "Active Sessions",
-                        subtitle = "View and manage logged-in devices",
-                        onClick = {
-                            showSessionsDialog = true
-                            sessionsLoading = true
-                            scope.launch {
-                                sessionsList = onLoadSessions()
-                                sessionsLoading = false
+                    SettingsCategory.ABOUT -> {
+                        item {
+                            SettingCard {
+                                SettingInfoItem(
+                                    icon = Icons.Default.Info,
+                                    title = "App Version",
+                                    subtitle = "MyChat Native Android · v1.0.0"
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingInfoItem(
+                                    icon = Icons.Default.CloudDone,
+                                    title = "Server Connection",
+                                    subtitle = (if (isConnected) "Connected · " else "Connecting · ") +
+                                        backendBaseUrl.ifBlank { "Resolving backend URL…" }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingClickItem(
+                                    icon = Icons.Default.HelpOutline,
+                                    title = "Help & Support",
+                                    subtitle = "Open MyChat support documentation",
+                                    onClick = { openExternalPage("help.html") }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingClickItem(
+                                    icon = Icons.Default.PrivacyTip,
+                                    title = "Privacy Policy",
+                                    subtitle = "Open MyChat Privacy Policy",
+                                    onClick = { openExternalPage("privacy.html") }
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                SettingClickItem(
+                                    icon = Icons.Default.Article,
+                                    title = "Terms of Service",
+                                    subtitle = "Open MyChat Terms of Service",
+                                    onClick = { openExternalPage("terms.html") }
+                                )
                             }
                         }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    SettingClickItem(
-                        icon = Icons.Default.DeleteForever,
-                        title = "Delete Account",
-                        subtitle = "Permanently delete your account and data",
-                        onClick = {
-                            deletePassText = ""
-                            deleteAccountError = null
-                            showDeleteAccountDialog = true
-                        }
-                    )
-                }
-            }
-
-            item {
-                Button(
-                    onClick = { showLogoutConfirm = true },
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.12f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Logout, null, tint = MaterialTheme.colorScheme.error)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Log Out of MyChat", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
-                }
-            }
-
-            item {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(top = 10.dp, bottom = 20.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        "MyChat Native Android App · v1.0.0",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-                    )
+                    }
                 }
             }
         }
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Private composables
-// ─────────────────────────────────────────────────────────────────────────────
+@Composable
+private fun SelectionContainerBox(text: String) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text(
+            text = text,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(12.dp)
+        )
+    }
+}
 
 @Composable
 private fun SectionHeader(title: String) {

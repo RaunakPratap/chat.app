@@ -6,6 +6,8 @@ import com.mychat.app.model.ChatMessage
 import com.mychat.app.model.CommunityItem
 import com.mychat.app.model.SessionsResponse
 import com.mychat.app.model.User
+import com.mychat.app.model.UserSettings
+import com.mychat.app.ui.screens.settings.SettingsCategory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -74,5 +76,64 @@ class ContractAndModelTest {
         assertTrue(sessions.ok)
         assertEquals(1, sessions.sessions.size)
         assertTrue(sessions.sessions[0].current)
+    }
+
+    @Test
+    fun userSettings_essentialDefaultsAreOnAndSavedOffChoicesPersist() {
+        val defaults = UserSettings()
+        assertTrue(defaults.notifications)
+        assertTrue(defaults.readReceipts)
+        assertTrue(defaults.notificationPreview)
+        assertTrue(defaults.notificationVibrate)
+        assertTrue(defaults.typingIndicator)
+        assertTrue(defaults.enterToSend)
+        assertTrue(defaults.autoDownloadMedia)
+        assertEquals("medium", defaults.fontSize)
+        assertEquals("comfortable", defaults.messageDensity)
+
+        val customJson = """
+            {
+              "notifications": false,
+              "read_receipts": false,
+              "notification_preview": false,
+              "notification_vibrate": false,
+              "typing_indicator": false,
+              "enter_to_send": false,
+              "auto_download_media": false,
+              "font_size": "large",
+              "message_density": "spacious",
+              "compact_bubbles": true,
+              "glass_ui": false
+            }
+        """.trimIndent()
+        val parsed = gson.fromJson(customJson, UserSettings::class.java)
+        assertFalse(parsed.notifications)
+        assertFalse(parsed.readReceipts)
+        assertFalse(parsed.notificationPreview)
+        assertFalse(parsed.notificationVibrate)
+        assertFalse(parsed.typingIndicator)
+        assertFalse(parsed.enterToSend)
+        assertFalse(parsed.autoDownloadMedia)
+        assertEquals("large", parsed.fontSize)
+        assertEquals("spacious", parsed.messageDensity)
+        assertTrue(parsed.compactBubbles)
+        assertFalse(parsed.glassUi)
+    }
+
+    @Test
+    fun settingsCategories_coverAllSevenSections() {
+        val titles = SettingsCategory.entries.map { it.title }
+        assertEquals(
+            listOf(
+                "Account",
+                "Privacy & Security",
+                "Notifications",
+                "Chats & Media",
+                "Appearance",
+                "Storage",
+                "About"
+            ),
+            titles
+        )
     }
 }

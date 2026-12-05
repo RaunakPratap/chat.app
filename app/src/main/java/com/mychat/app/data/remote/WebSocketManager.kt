@@ -40,6 +40,7 @@ data class ConversationClearedEvent(val userId: String)
 data class BlockEvent(val userId: String, val blocked: Boolean)
 data class WsErrorEvent(val requestId: String?, val error: String)
 data class CommunityListEvent(val communities: List<CommunityItem>, val isDiscover: Boolean)
+data class BlockedListEvent(val users: List<User>)
 
 class WebSocketManager {
 
@@ -115,6 +116,9 @@ class WebSocketManager {
 
     private val _communityEvents = MutableSharedFlow<CommunityListEvent>(extraBufferCapacity = 8)
     val communityEvents: SharedFlow<CommunityListEvent> = _communityEvents.asSharedFlow()
+
+    private val _blockedListEvents = MutableSharedFlow<BlockedListEvent>(extraBufferCapacity = 8)
+    val blockedListEvents: SharedFlow<BlockedListEvent> = _blockedListEvents.asSharedFlow()
 
     var onUrlRefreshNeeded: (suspend () -> String?)? = null
 
@@ -281,6 +285,13 @@ class WebSocketManager {
                             if (uid.isNotBlank()) {
                                 scope.launch { _blockEvents.emit(BlockEvent(uid, blocked)) }
                             }
+                        }
+                        "blocked:list" -> {
+                            val arr = jsonObj.getAsJsonArray("users")
+                            val list = if (arr != null) {
+                                arr.mapNotNull { runCatching { gson.fromJson(it, User::class.java) }.getOrNull() }
+                            } else emptyList()
+                            scope.launch { _blockedListEvents.emit(BlockedListEvent(list)) }
                         }
                         "community:discover", "community:list" -> {
                             val arr = jsonObj.getAsJsonArray("communities")
@@ -526,6 +537,10 @@ class WebSocketManager {
             "emoji" to emoji
         )
         return webSocket?.send(gson.toJson(payload)) ?: false
+    }
+
+    fun requestBlockedList(): Boolean {
+        return webSocket?.send(gson.toJson(mapOf("type" to "blocked:list"))) ?: false
     }
 
     fun requestCommunities(): Boolean {

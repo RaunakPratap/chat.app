@@ -1559,7 +1559,8 @@ async function openSettings(tab = null) {
       <div class="setting"><label class="settingSwitch"><span><b>Message preview</b></span><input id="previewNotif" type="checkbox" ${settings.notification_preview !== false ? 'checked' : ''}><i></i></label></div>
       <div class="setting"><button id="enableNotifSettings" class="action">Enable / refresh push notifications</button></div>`,
     about: `<div class="settingsPageHead"><button id="settingsPageBack" class="settingsPageBack">‹</button><div><h1>About MyChat</h1><p>MyChat PC Web Client — connected to your Windows backend.</p></div></div>
-      <div class="setting"><b>Backend URL</b><small>${esc(backendBase || 'Connecting…')}</small></div>`
+      <div class="setting"><b>Backend URL</b><small>${esc(backendBase || 'Connecting…')}</small></div>
+      <div class="setting"><a href="/help.html" target="_blank" rel="noopener">Help &amp; Support</a> · <a href="/privacy.html" target="_blank" rel="noopener">Privacy Policy</a> · <a href="/terms.html" target="_blank" rel="noopener">Terms of Service</a></div>`
   };
 
   function showHome() {

@@ -13,6 +13,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -34,7 +35,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -46,6 +54,7 @@ import coil.compose.AsyncImage
 import com.mychat.app.model.ChatListItem
 import com.mychat.app.model.ChatMessage
 import com.mychat.app.model.User
+import com.mychat.app.ui.components.FullScreenImageViewer
 import com.mychat.app.ui.components.TickMarks
 import com.mychat.app.ui.components.UserAvatar
 import kotlinx.coroutines.launch
@@ -73,6 +82,12 @@ fun ChatDetailScreen(
     wallpaper: String = "classic",
     glassUi: Boolean = true,
     readReceiptsEnabled: Boolean = true,
+    enterToSend: Boolean = true,
+    fontSize: String = "medium",
+    messageDensity: String = "comfortable",
+    compactBubbles: Boolean = false,
+    animations: Boolean = true,
+    autoDownloadMedia: Boolean = true,
     isBlocked: Boolean = false,
     isMuted: Boolean = false,
     incognitoKeyboard: Boolean = false,
@@ -146,7 +161,16 @@ fun ChatDetailScreen(
     var editText by remember { mutableStateOf("") }
     var forwardMessageTarget by remember { mutableStateOf<ChatMessage?>(null) }
     var selectedForwardIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var viewingImage by remember { mutableStateOf<Pair<String, String?>?>(null) }
     val bottomSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    viewingImage?.let { (imgUrl, imgTitle) ->
+        FullScreenImageViewer(
+            imageUrl = imgUrl,
+            title = imgTitle,
+            onDismiss = { viewingImage = null }
+        )
+    }
 
     // ── Pinned message ────────────────────────────────────────────────────────
     val pinnedMessage by remember(messages) {
@@ -157,7 +181,8 @@ fun ChatDetailScreen(
     // Scroll to bottom when new message arrives
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.size - 1)
+            if (animations) listState.animateScrollToItem(messages.size - 1)
+            else listState.scrollToItem(messages.size - 1)
         }
     }
 
@@ -505,7 +530,17 @@ fun ChatDetailScreen(
                         IconButton(onClick = onBackClick) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                         }
-                        UserAvatar(name = targetUser.displayName, dp = targetUser.dp, isOnline = isOnline, size = 44.dp)
+                        UserAvatar(
+                            name = targetUser.displayName,
+                            dp = targetUser.dp,
+                            isOnline = isOnline,
+                            size = 44.dp,
+                            modifier = Modifier.clickable(enabled = !targetUser.dp.isNullOrBlank()) {
+                                targetUser.dp?.let { dpUrl ->
+                                    viewingImage = dpUrl to targetUser.displayName
+                                }
+                            }
+                        )
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -703,13 +738,18 @@ fun ChatDetailScreen(
         ) {
             // Message list
             val listMessages = if (searchQuery.isBlank()) messages else displayedMessages
+            val messageSpacing = when (messageDensity) {
+                "compact" -> 2.dp
+                "spacious" -> 10.dp
+                else -> 5.dp
+            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                verticalArrangement = Arrangement.spacedBy(messageSpacing)
             ) {
                 // Load more button
                 if (hasMoreHistory) {
@@ -731,6 +771,11 @@ fun ChatDetailScreen(
                         message = msg,
                         myId = myId,
                         readReceiptsEnabled = readReceiptsEnabled,
+                        fontSize = fontSize,
+                        compactBubbles = compactBubbles,
+                        glassUi = glassUi,
+                        animations = animations,
+                        autoDownloadMedia = autoDownloadMedia,
                         onLongPress = {
                             longPressedMessage = msg
                             showBottomSheet = true
@@ -738,15 +783,16 @@ fun ChatDetailScreen(
                             showEmojiPicker = false
                         },
                         onReply = { replyTarget = it },
-                        onRetry = { onRetryMessage(msg.id) }
+                        onRetry = { onRetryMessage(msg.id) },
+                        onImageClick = { url, title -> viewingImage = url to title }
                     )
                 }
             }
 
             // Composer
             Surface(
-                tonalElevation = 2.dp,
-                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = if (glassUi) 4.dp else 2.dp,
+                color = if (glassUi) MaterialTheme.colorScheme.surface.copy(alpha = 0.92f) else MaterialTheme.colorScheme.surface,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
@@ -808,17 +854,44 @@ fun ChatDetailScreen(
                             )
                         }
 
+                        val sendCurrentMessage = {
+                            if (textInput.isNotBlank()) {
+                                val replyId = replyTarget?.id?.toLongOrNull()
+                                onSendMessage(textInput.trim(), replyId)
+                                textInput = ""
+                                replyTarget = null
+                                onTyping(false)
+                            }
+                        }
+
                         OutlinedTextField(
                             value = textInput,
                             onValueChange = { textInput = it },
                             enabled = !isBlocked,
                             placeholder = { Text(if (isBlocked) "User is blocked" else "Message…", fontSize = 14.sp) },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .onPreviewKeyEvent { evt ->
+                                    if (enterToSend &&
+                                        evt.type == KeyEventType.KeyDown &&
+                                        evt.key == Key.Enter &&
+                                        !evt.isShiftPressed
+                                    ) {
+                                        sendCurrentMessage()
+                                        true
+                                    } else false
+                                },
                             maxLines = 5,
                             shape = RoundedCornerShape(22.dp),
                             keyboardOptions = KeyboardOptions(
                                 capitalization = KeyboardCapitalization.Sentences,
-                                autoCorrectEnabled = !incognitoKeyboard
+                                autoCorrectEnabled = !incognitoKeyboard,
+                                imeAction = if (enterToSend) ImeAction.Send else ImeAction.Default
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    if (enterToSend) sendCurrentMessage()
+                                }
                             ),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = accent,
@@ -834,15 +907,7 @@ fun ChatDetailScreen(
                                     if (textInput.isNotBlank()) Brush.linearGradient(listOf(accent2, accent))
                                     else Brush.linearGradient(listOf(Color(0xFF98ABB5), Color(0xFF98ABB5)))
                                 )
-                                .clickable {
-                                    if (textInput.isNotBlank()) {
-                                        val replyId = replyTarget?.id?.toLongOrNull()
-                                        onSendMessage(textInput.trim(), replyId)
-                                        textInput = ""
-                                        replyTarget = null
-                                        onTyping(false)
-                                    }
-                                },
+                                .clickable { sendCurrentMessage() },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -865,30 +930,54 @@ fun MessageBubble(
     message: ChatMessage,
     myId: String,
     readReceiptsEnabled: Boolean = true,
+    fontSize: String = "medium",
+    compactBubbles: Boolean = false,
+    glassUi: Boolean = true,
+    animations: Boolean = true,
+    autoDownloadMedia: Boolean = true,
     onLongPress: () -> Unit = {},
     onReply: (ChatMessage) -> Unit = {},
-    onRetry: () -> Unit = {}
+    onRetry: () -> Unit = {},
+    onImageClick: (String, String?) -> Unit = { _, _ -> }
 ) {
     val isMine = message.senderId == myId || message.isMine
     val accent = Color(0xFF0B8C72)
 
     // Colors matching web app
+    val bubbleAlpha = if (glassUi) 0.88f else 1f
     val bubbleBg = if (isMine) {
         Brush.linearGradient(
-            listOf(Color(0xFFD9FFF2), Color(0xFFBFE9DC)),
+            listOf(Color(0xFFD9FFF2).copy(alpha = bubbleAlpha), Color(0xFFBFE9DC).copy(alpha = bubbleAlpha)),
             start = androidx.compose.ui.geometry.Offset(0f, 0f),
             end = androidx.compose.ui.geometry.Offset(1f, 1f)
         )
     } else {
-        Brush.linearGradient(listOf(Color.White, Color.White))
+        Brush.linearGradient(listOf(Color.White.copy(alpha = bubbleAlpha), Color.White.copy(alpha = bubbleAlpha)))
     }
     val textColor = if (isMine) Color(0xFF12362F) else Color(0xFF17242B)
-    // Tick color: for dark-bg bubbles use light; for light-bg use dark
-    val tickColor = if (isMine) textColor.copy(alpha = 0.72f) else Color(0xFF8A9BA8)
     val shape = if (isMine) {
         RoundedCornerShape(16.dp, 16.dp, 5.dp, 16.dp)
     } else {
         RoundedCornerShape(16.dp, 16.dp, 16.dp, 5.dp)
+    }
+    val bubbleBorderModifier = if (glassUi) {
+        Modifier.border(
+            width = 1.dp,
+            color = if (isMine) accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.55f),
+            shape = shape
+        )
+    } else Modifier
+    val hPad = if (compactBubbles) 10.dp else 13.dp
+    val vPad = if (compactBubbles) 6.dp else 9.dp
+    val msgTextSize = when (fontSize) {
+        "small" -> 13.sp
+        "large" -> 16.5.sp
+        else -> 14.5.sp
+    }
+    val msgLineHeight = when (fontSize) {
+        "small" -> 18.sp
+        "large" -> 23.sp
+        else -> 20.sp
     }
 
     // Swipe-to-reply state
@@ -945,10 +1034,11 @@ fun MessageBubble(
             }
         }
 
+        val displayDrag = if (animations) animatedDrag else dragOffset.coerceIn(-40f, 40f)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .offset(x = animatedDrag.dp),
+                .offset(x = displayDrag.dp),
             horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
         ) {
             Box(
@@ -957,8 +1047,9 @@ fun MessageBubble(
                     .wrapContentWidth(if (isMine) Alignment.End else Alignment.Start)
                     .clip(shape)
                     .background(bubbleBg)
+                    .then(bubbleBorderModifier)
                     .combinedClickable(onLongClick = onLongPress, onClick = {})
-                    .padding(horizontal = 13.dp, vertical = 9.dp)
+                    .padding(horizontal = hPad, vertical = vPad)
             ) {
                 Column {
                     // Forwarded tag
@@ -1007,16 +1098,41 @@ fun MessageBubble(
                     // Media
                     val media = message.media
                     if (media != null) {
+                        var manualDownload by remember(media.id) { mutableStateOf(false) }
                         when {
                             media.mime.startsWith("image/") -> {
-                                AsyncImage(
-                                    model = media.url,
-                                    contentDescription = media.originalName,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 220.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                )
+                                if (autoDownloadMedia || isMine || manualDownload) {
+                                    AsyncImage(
+                                        model = media.url,
+                                        contentDescription = media.originalName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 120.dp, max = 220.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .combinedClickable(
+                                                onClick = { onImageClick(media.url, media.originalName) },
+                                                onLongClick = onLongPress
+                                            )
+                                    )
+                                } else {
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color.Black.copy(0.08f))
+                                            .clickable { manualDownload = true }
+                                            .padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(Icons.Default.Download, null, tint = accent)
+                                        Column {
+                                            Text("Tap to download image", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = textColor)
+                                            Text("${media.originalName} · ${formatFileSize(media.size)}", fontSize = 10.sp, color = textColor.copy(0.7f))
+                                        }
+                                    }
+                                }
                             }
                             media.mime.startsWith("video/") -> {
                                 Box(
@@ -1063,8 +1179,8 @@ fun MessageBubble(
                         Text(
                             message.text,
                             color = textColor,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp
+                            fontSize = msgTextSize,
+                            lineHeight = msgLineHeight
                         )
                     }
 

@@ -338,7 +338,9 @@ async function schema() {
       ADD COLUMN IF NOT EXISTS notification_volume INTEGER NOT NULL DEFAULT 70,
       ADD COLUMN IF NOT EXISTS notification_vibrate BOOLEAN NOT NULL DEFAULT true,
       ADD COLUMN IF NOT EXISTS online_visibility TEXT NOT NULL DEFAULT 'everyone',
-      ADD COLUMN IF NOT EXISTS status_visibility TEXT NOT NULL DEFAULT 'everyone';
+      ADD COLUMN IF NOT EXISTS status_visibility TEXT NOT NULL DEFAULT 'everyone',
+      ADD COLUMN IF NOT EXISTS font_size TEXT NOT NULL DEFAULT 'medium',
+      ADD COLUMN IF NOT EXISTS auto_download_media BOOLEAN NOT NULL DEFAULT true;
     ALTER TABLE messages
       ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ,
       ADD COLUMN IF NOT EXISTS forwarded_from_id BIGINT,
@@ -617,6 +619,9 @@ async function saveSettings(uid, partial) {
   const density = ['compact', 'comfortable', 'cozy', 'spacious'].includes(String(s.message_density || ''))
     ? String(s.message_density)
     : prev.message_density || 'comfortable';
+  const fontSize = ['small', 'medium', 'large'].includes(String(s.font_size || ''))
+    ? String(s.font_size)
+    : prev.font_size || 'medium';
   const theme = ['light', 'dark', 'system'].includes(String(s.theme || ''))
     ? String(s.theme)
     : prev.theme || 'light';
@@ -636,6 +641,8 @@ async function saveSettings(uid, partial) {
     glass_intensity: clamp(s.glass_intensity, prev.glass_intensity ?? 70),
     animations: s.animations !== undefined ? !!s.animations : prev.animations !== false,
     message_density: density,
+    font_size: fontSize,
+    auto_download_media: s.auto_download_media !== undefined ? !!s.auto_download_media : prev.auto_download_media !== false,
     notification_preview: s.notification_preview !== undefined ? !!s.notification_preview : prev.notification_preview !== false,
     notification_volume: clamp(s.notification_volume, prev.notification_volume ?? 70),
     notification_vibrate: s.notification_vibrate !== undefined ? !!s.notification_vibrate : prev.notification_vibrate !== false,
@@ -644,9 +651,9 @@ async function saveSettings(uid, partial) {
   };
 
   await q(
-    `INSERT INTO settings(user_id,notifications,read_receipts,last_seen_visibility,dp_visibility,theme,wallpaper,typing_indicator,enter_to_send,compact_bubbles,glass_ui,glass_intensity,animations,message_density,notification_preview,notification_volume,notification_vibrate,online_visibility,status_visibility)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-     ON CONFLICT(user_id) DO UPDATE SET notifications=$2,read_receipts=$3,last_seen_visibility=$4,dp_visibility=$5,theme=$6,wallpaper=$7,typing_indicator=$8,enter_to_send=$9,compact_bubbles=$10,glass_ui=$11,glass_intensity=$12,animations=$13,message_density=$14,notification_preview=$15,notification_volume=$16,notification_vibrate=$17,online_visibility=$18,status_visibility=$19`,
+    `INSERT INTO settings(user_id,notifications,read_receipts,last_seen_visibility,dp_visibility,theme,wallpaper,typing_indicator,enter_to_send,compact_bubbles,glass_ui,glass_intensity,animations,message_density,font_size,auto_download_media,notification_preview,notification_volume,notification_vibrate,online_visibility,status_visibility)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+     ON CONFLICT(user_id) DO UPDATE SET notifications=$2,read_receipts=$3,last_seen_visibility=$4,dp_visibility=$5,theme=$6,wallpaper=$7,typing_indicator=$8,enter_to_send=$9,compact_bubbles=$10,glass_ui=$11,glass_intensity=$12,animations=$13,message_density=$14,font_size=$15,auto_download_media=$16,notification_preview=$17,notification_volume=$18,notification_vibrate=$19,online_visibility=$20,status_visibility=$21`,
     [
       uid,
       next.notifications,
@@ -662,6 +669,8 @@ async function saveSettings(uid, partial) {
       next.glass_intensity,
       next.animations,
       next.message_density,
+      next.font_size,
+      next.auto_download_media,
       next.notification_preview,
       next.notification_volume,
       next.notification_vibrate,
@@ -1195,7 +1204,13 @@ async function socketMessage(ws, p) {
 
   if (p.type === 'typing') {
     const to = Number(p.to || 0);
-    if (to) broadcast(to, { type: 'typing', from: m.uid, active: !!p.active });
+    if (!to) return;
+    if (p.active) {
+      const senderSettings = await settings(m.uid);
+      const receiverSettings = await settings(to);
+      if (senderSettings?.typing_indicator === false || receiverSettings?.typing_indicator === false) return;
+    }
+    broadcast(to, { type: 'typing', from: m.uid, active: !!p.active });
     return;
   }
 

@@ -184,7 +184,9 @@ data class UserSettings(
     @SerializedName("notification_volume") val notificationVolume: Int = 70,
     @SerializedName("notification_vibrate") val notificationVibrate: Boolean = true,
     @SerializedName("online_visibility") val onlineVisibility: String = "everyone",
-    @SerializedName("status_visibility") val statusVisibility: String = "everyone"
+    @SerializedName("status_visibility") val statusVisibility: String = "everyone",
+    @SerializedName("font_size") val fontSize: String = "medium",
+    @SerializedName("auto_download_media") val autoDownloadMedia: Boolean = true
 )
 
 data class SettingsResponse(
@@ -277,5 +279,11 @@ data class SessionInfo(
 data class SessionsResponse(
     val ok: Boolean = false,
     val sessions: List<SessionInfo> = emptyList(),
+    val error: String? = null
+)
+
+data class DeviceRecoveryResponse(
+    val ok: Boolean = false,
+    @SerializedName("device_recovery_token") val deviceRecoveryToken: String? = null,
     val error: String? = null
 )

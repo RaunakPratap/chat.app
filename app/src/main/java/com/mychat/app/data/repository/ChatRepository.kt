@@ -75,6 +75,11 @@ class ChatRepository(private val tokenManager: TokenManager) {
     private val _discoverCommunities = MutableStateFlow<List<CommunityItem>>(emptyList())
     val discoverCommunities: StateFlow<List<CommunityItem>> = _discoverCommunities.asStateFlow()
 
+    private val _blockedUsers = MutableStateFlow<List<User>>(emptyList())
+    val blockedUsers: StateFlow<List<User>> = _blockedUsers.asStateFlow()
+
+    private val gson = com.google.gson.Gson()
+
     @Volatile
     private var activeChatUserId: String? = null
 
@@ -85,6 +90,38 @@ class ChatRepository(private val tokenManager: TokenManager) {
     fun getCurrentBaseUrl(): String = currentBaseUrl
 
     suspend fun getAuthToken(): String? = tokenManager.tokenFlow.firstOrNull()
+
+    fun resolveMediaUrl(raw: String?): String? {
+        val v = raw?.trim()
+        if (v.isNullOrBlank()) return null
+        if (v.startsWith("http://", ignoreCase = true) ||
+            v.startsWith("https://", ignoreCase = true) ||
+            v.startsWith("data:", ignoreCase = true)
+        ) return v
+        val base = currentBaseUrl.trimEnd('/')
+        return if (v.startsWith("/")) "$base$v" else "$base/$v"
+    }
+
+    private fun normalizeUser(u: User): User = u.copy(dp = resolveMediaUrl(u.dp))
+
+    private fun normalizeChatItem(c: ChatListItem): ChatListItem = c.copy(dp = resolveMediaUrl(c.dp))
+
+    private fun normalizeMessage(m: ChatMessage): ChatMessage {
+        val normMedia = m.media?.let { it.copy(url = resolveMediaUrl(it.url) ?: it.url) }
+        return m.copy(media = normMedia, mediaUrl = resolveMediaUrl(m.mediaUrl))
+    }
+
+    private fun normalizeStatus(s: StatusItem): StatusItem {
+        val normMedia = s.media?.let { it.copy(url = resolveMediaUrl(it.url) ?: it.url) }
+        val normViewers = s.viewers.map { it.copy(dp = resolveMediaUrl(it.dp)) }
+        return s.copy(dp = resolveMediaUrl(s.dp), media = normMedia, viewers = normViewers)
+    }
+
+    private suspend fun persistCachedSettings(s: UserSettings) {
+        try {
+            tokenManager.saveCachedSettingsJson(gson.toJson(s))
+        } catch (_: Exception) {}
+    }
 
     private val okHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -98,6 +135,17 @@ class ChatRepository(private val tokenManager: TokenManager) {
         .build()
 
     init {
+        scope.launch {
+            try {
+                val cachedJson = tokenManager.cachedSettingsJsonFlow.firstOrNull()
+                if (!cachedJson.isNullOrBlank()) {
+                    gson.fromJson(cachedJson, UserSettings::class.java)?.let {
+                        _settingsState.value = it
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
         webSocketManager.onUrlRefreshNeeded = {
             resolveBaseUrl()
         }
@@ -137,7 +185,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
             webSocketManager.historyEvents.collect { evt ->
                 val myId = tokenManager.userIdFlow.firstOrNull() ?: ""
                 val processed = evt.messages.map { m ->
-                    m.copy(
+                    normalizeMessage(m).copy(
                         isMine = m.senderId == myId,
                         timestamp = parseIsoToMillis(m.createdAt) ?: m.timestamp,
                         sendStatus = "sent"
@@ -177,7 +225,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
                 if (peerId.isNotBlank()) {
                     addMessageToState(
                         peerId,
-                        msg.copy(
+                        normalizeMessage(msg).copy(
                             isMine = isMine,
                             timestamp = parseIsoToMillis(msg.createdAt) ?: msg.timestamp,
                             sendStatus = "sent",
@@ -238,11 +286,12 @@ class ChatRepository(private val tokenManager: TokenManager) {
         }
         scope.launch {
             webSocketManager.profileEvents.collect { evt ->
+                val normUser = normalizeUser(evt.user)
                 if (evt.isSelf) {
-                    _myUser.value = evt.user
+                    _myUser.value = normUser
                 } else {
                     val profiles = _userProfiles.value.toMutableMap()
-                    val u = if (evt.dpForbidden) evt.user.copy(dp = null) else evt.user
+                    val u = if (evt.dpForbidden) normUser.copy(dp = null) else normUser
                     profiles[u.id] = u
                     _userProfiles.value = profiles
                     _chatListState.value = _chatListState.value.map { item ->
@@ -258,7 +307,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         }
         scope.launch {
             webSocketManager.statusEvents.collect { evt ->
-                _statusList.value = evt.statuses
+                _statusList.value = evt.statuses.map { normalizeStatus(it) }
             }
         }
         scope.launch {
@@ -286,10 +335,16 @@ class ChatRepository(private val tokenManager: TokenManager) {
             }
         }
         scope.launch {
+            webSocketManager.blockedListEvents.collect { evt ->
+                _blockedUsers.value = evt.users.map { normalizeUser(it) }
+            }
+        }
+        scope.launch {
             webSocketManager.chatListEvents.collect { evt ->
-                _chatListState.value = evt.chats
+                val normChats = evt.chats.map { normalizeChatItem(it) }
+                _chatListState.value = normChats
                 val profiles = _userProfiles.value.toMutableMap()
-                evt.chats.forEach { c ->
+                normChats.forEach { c ->
                     profiles[c.id] = User(
                         id = c.id,
                         phone = c.phone,
@@ -305,6 +360,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         scope.launch {
             webSocketManager.settingsEvents.collect { evt ->
                 _settingsState.value = evt.settings
+                persistCachedSettings(evt.settings)
             }
         }
     }
@@ -402,7 +458,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
                 val body = res.body()!!
                 if (body.ok && body.token != null && body.user != null) {
                     tokenManager.saveSession(body.token, body.user.id, body.user.phone)
-                    _myUser.value = body.user
+                    _myUser.value = normalizeUser(body.user)
                     webSocketManager.connect(currentBaseUrl, body.token)
                 }
                 body
@@ -424,7 +480,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
                     val body = res.body()!!
                     if (body.ok && body.token != null && body.user != null) {
                         tokenManager.saveSession(body.token, body.user.id, body.user.phone)
-                        _myUser.value = body.user
+                        _myUser.value = normalizeUser(body.user)
                         webSocketManager.connect(currentBaseUrl, body.token)
                     }
                     body
@@ -463,6 +519,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         _chatListState.value = emptyList()
         _messagesState.value = emptyMap()
         _myUser.value = null
+        _settingsState.value = UserSettings()
     }
 
     // ---- Me ----
@@ -471,7 +528,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         try {
             val res = apiService?.getMe("Bearer $t")
             if (res?.isSuccessful == true) {
-                res.body()?.user?.also { _myUser.value = it }
+                res.body()?.user?.let { normalizeUser(it) }?.also { _myUser.value = it }
             } else null
         } catch (_: Exception) { null }
     }
@@ -482,7 +539,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         try {
             val res = apiService?.getChats("Bearer $t")
             if (res?.isSuccessful == true) {
-                val chats = res.body()?.chats ?: emptyList()
+                val chats = (res.body()?.chats ?: emptyList()).map { normalizeChatItem(it) }
                 _chatListState.value = chats
                 val profiles = _userProfiles.value.toMutableMap()
                 chats.forEach { c ->
@@ -512,7 +569,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
                     val body = res.body()
                     val msgs = body?.messages ?: emptyList()
                     val processed = msgs.map { m ->
-                        m.copy(
+                        normalizeMessage(m).copy(
                             isMine = m.senderId == myId,
                             timestamp = parseIsoToMillis(m.createdAt) ?: m.timestamp,
                             sendStatus = "sent"
@@ -614,6 +671,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
     }
 
     fun sendTyping(receiverId: String, isTyping: Boolean) {
+        if (isTyping && !_settingsState.value.typingIndicator) return
         webSocketManager.sendTyping(receiverId, isTyping)
     }
 
@@ -732,7 +790,10 @@ class ChatRepository(private val tokenManager: TokenManager) {
         try {
             val res = apiService?.getSettings("Bearer $t")
             if (res?.isSuccessful == true) {
-                res.body()?.settings?.also { _settingsState.value = it }
+                res.body()?.settings?.also {
+                    _settingsState.value = it
+                    persistCachedSettings(it)
+                }
             } else null
         } catch (_: Exception) { null }
     }
@@ -756,15 +817,20 @@ class ChatRepository(private val tokenManager: TokenManager) {
             "compact_bubbles" -> current.copy(compactBubbles = value as? Boolean ?: false)
             "glass_ui" -> current.copy(glassUi = value as? Boolean ?: true)
             "message_density" -> current.copy(messageDensity = value as? String ?: "comfortable")
+            "font_size" -> current.copy(fontSize = value as? String ?: "medium")
+            "auto_download_media" -> current.copy(autoDownloadMedia = value as? Boolean ?: true)
             else -> current
         }
         _settingsState.value = updatedMap
+        persistCachedSettings(updatedMap)
 
         val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext false
         try {
             val res = apiService?.updateSettings(mapOf(key to value), "Bearer $t")
             if (res?.isSuccessful == true && res.body()?.settings != null) {
-                _settingsState.value = res.body()?.settings!!
+                val saved = res.body()!!.settings!!
+                _settingsState.value = saved
+                persistCachedSettings(saved)
             }
             res?.isSuccessful == true
         } catch (_: Exception) { false }
@@ -777,7 +843,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         try {
             val res = apiService?.updateProfile(mapOf("name" to trimmed), "Bearer $t")
             if (res?.isSuccessful == true && res.body()?.ok == true) {
-                res.body()?.user?.let { _myUser.value = it } ?: run {
+                res.body()?.user?.let { _myUser.value = normalizeUser(it) } ?: run {
                     _myUser.value = _myUser.value?.copy(name = trimmed)
                 }
                 true
@@ -866,13 +932,32 @@ class ChatRepository(private val tokenManager: TokenManager) {
         } catch (_: Exception) { false }
     }
 
+    fun refreshBlockedUsers() {
+        webSocketManager.requestBlockedList()
+    }
+
+    suspend fun registerTrustedRecoveryDevice(): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
+        val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext Pair(false, "Not signed in")
+        try {
+            val res = apiService?.registerRecoveryDevice("Bearer $t")
+            val body = res?.body()
+            if (res?.isSuccessful == true && body?.ok == true && !body.deviceRecoveryToken.isNullOrBlank()) {
+                Pair(true, body.deviceRecoveryToken)
+            } else {
+                Pair(false, body?.error ?: "Could not register recovery device")
+            }
+        } catch (e: Exception) {
+            Pair(false, e.localizedMessage ?: "Connection error")
+        }
+    }
+
     // ---- Status ----
     suspend fun fetchStatuses(): List<StatusItem> = withContext(Dispatchers.IO) {
         val t = tokenManager.tokenFlow.firstOrNull() ?: return@withContext emptyList()
         try {
             val res = apiService?.getStatuses("Bearer $t")
             if (res?.isSuccessful == true) {
-                val statuses = res.body()?.statuses ?: emptyList()
+                val statuses = (res.body()?.statuses ?: emptyList()).map { normalizeStatus(it) }
                 _statusList.value = statuses
                 statuses
             } else emptyList()
@@ -884,7 +969,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         try {
             val res = apiService?.postStatus(mapOf("body" to body), "Bearer $t")
             if (res?.isSuccessful == true) {
-                res.body()?.statuses?.let { _statusList.value = it }
+                res.body()?.statuses?.let { list -> _statusList.value = list.map { normalizeStatus(it) } }
                 true
             } else false
         } catch (_: Exception) { false }
@@ -895,7 +980,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         try {
             val res = apiService?.likeStatus(mapOf("status_id" to statusId, "liked" to liked), "Bearer $t")
             if (res?.isSuccessful == true) {
-                res.body()?.statuses?.let { _statusList.value = it }
+                res.body()?.statuses?.let { list -> _statusList.value = list.map { normalizeStatus(it) } }
                 true
             } else false
         } catch (_: Exception) { false }
@@ -906,7 +991,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         try {
             val res = apiService?.viewStatus(mapOf("status_id" to statusId), "Bearer $t")
             if (res?.isSuccessful == true) {
-                res.body()?.statuses?.let { _statusList.value = it }
+                res.body()?.statuses?.let { list -> _statusList.value = list.map { normalizeStatus(it) } }
                 true
             } else false
         } catch (_: Exception) { false }
@@ -917,7 +1002,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         try {
             val res = apiService?.deleteStatus(mapOf("status_id" to statusId), "Bearer $t")
             if (res?.isSuccessful == true) {
-                res.body()?.statuses?.let { _statusList.value = it }
+                res.body()?.statuses?.let { list -> _statusList.value = list.map { normalizeStatus(it) } }
                 true
             } else false
         } catch (_: Exception) { false }
@@ -968,6 +1053,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
                 _chatListState.value = emptyList()
                 _messagesState.value = emptyMap()
                 _myUser.value = null
+                _settingsState.value = UserSettings()
                 Pair(true, null)
             } else {
                 Pair(false, parseErrorMessage(res?.errorBody()?.string()) ?: res?.body()?.error ?: "Failed to delete account")
@@ -1003,7 +1089,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
         try {
             val res = apiService?.searchUsers(query, "Bearer $t")
             if (res?.isSuccessful == true) {
-                res.body()?.users?.filter { it.id != myId }?.distinctBy { it.id } ?: emptyList()
+                res.body()?.users?.filter { it.id != myId }?.distinctBy { it.id }?.map { normalizeUser(it) } ?: emptyList()
             } else emptyList()
         } catch (_: Exception) { emptyList() }
     }
@@ -1024,7 +1110,7 @@ class ChatRepository(private val tokenManager: TokenManager) {
             val part = okhttp3.MultipartBody.Part.createFormData("file", fileName, reqBody)
             val res = apiService?.uploadDp(part, "Bearer $t")
             if (res?.isSuccessful == true && res.body()?.ok == true) {
-                val newDp = res.body()?.dp
+                val newDp = resolveMediaUrl(res.body()?.dp)
                 if (newDp != null) {
                     _myUser.value = _myUser.value?.copy(dp = newDp)
                 }

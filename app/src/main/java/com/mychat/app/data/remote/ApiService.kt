@@ -161,6 +161,11 @@ interface ApiService {
         @Body body: Map<String, @JvmSuppressWildcards Any>,
         @Header("Authorization") token: String
     ): Response<GenericResponse>
+
+    @POST("api/device-recovery")
+    suspend fun registerRecoveryDevice(
+        @Header("Authorization") token: String
+    ): Response<DeviceRecoveryResponse>
 }
 
 data class MediaUploadResponse(

@@ -32,6 +32,7 @@ class TokenManager(private val context: Context) {
         val PINNED_CHATS_KEY = stringPreferencesKey("pinned_chats")
         val ARCHIVED_CHATS_KEY = stringPreferencesKey("archived_chats")
         val INCOGNITO_KEYBOARD_KEY = booleanPreferencesKey("incognito_keyboard")
+        val CACHED_SETTINGS_KEY = stringPreferencesKey("cached_user_settings")
     }
 
     val tokenFlow: Flow<String?> = context.dataStore.data.map { prefs ->
@@ -88,6 +89,16 @@ class TokenManager(private val context: Context) {
 
     val incognitoKeyboardFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
         prefs[INCOGNITO_KEYBOARD_KEY] ?: false
+    }
+
+    val cachedSettingsJsonFlow: Flow<String?> = context.dataStore.data.map { prefs ->
+        prefs[CACHED_SETTINGS_KEY]
+    }
+
+    suspend fun saveCachedSettingsJson(json: String) {
+        context.dataStore.edit { prefs ->
+            prefs[CACHED_SETTINGS_KEY] = json
+        }
     }
 
     suspend fun saveAppLock(enabled: Boolean, pin: String? = null) {
@@ -203,6 +214,7 @@ class TokenManager(private val context: Context) {
             prefs.remove(TOKEN_KEY)
             prefs.remove(USER_ID_KEY)
             prefs.remove(USERNAME_KEY)
+            prefs.remove(CACHED_SETTINGS_KEY)
         }
     }
 }
